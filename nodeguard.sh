@@ -1024,7 +1024,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.25
+NG_VERSION=v9.26
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -1283,6 +1283,34 @@ ng_rm_tmp(){
   done
   return 0
 }
+# F59 (v9.26): a lock is an EMPTY directory by construction - this script only
+# ever creates one with mkdir and only ever releases it with rmdir, and nothing
+# is written inside. Reclaiming a stale lock with `rm -rf` was therefore always
+# equivalent to `rmdir` in the legitimate case, and strictly MORE destructive in
+# the illegitimate one. Measured (k1probe4 X1): with NG_LOCK relocated onto a
+# real directory, the stale-reclaim path deleted that directory WHOLE - two
+# files and a two-level subtree, one pass - and busybox rm has no root-style
+# guard for such a path. The same shape existed at three SUBHEAL_LOCK sites
+# (L1404 reclaim, L1443 backoff release, L1460 child EXIT trap); NG_SUBHEAL_LOCK
+# is equally conf-overridable, so the blast radius was identical.
+# This helper is the single place that may remove a lock path:
+#   directory (not a symlink) -> rmdir: cannot delete a non-empty dir at all,
+#                               so a foreign non-empty dir is refused loudly
+#                               instead of being wiped
+#   anything else (file/symlink) -> rm -f, which cannot recurse either
+# Consequence: the reclaim can no longer destroy data it does not own, and every
+# legitimate stale lock is still released exactly as before (empty -> rmdir ok).
+ng_drop_lock(){
+  if [ -z "$1" ]; then return 0; fi
+  if [ -d "$1" ] && [ ! -L "$1" ]; then
+    rmdir "$1" 2>/dev/null && return 0
+    # rmdir failed: not empty, or busy. Say so; never recurse.
+    log "ERR lock path [$1] is a NON-EMPTY or busy directory - refusing recursive delete (F59)"
+    return 1
+  fi
+  rm -f "$1" 2>/dev/null
+  return 0
+}
 # F29 (v9.12): one WARN per round if the conf still carries the
 # removed JIT_NEUTRAL key (parsed earlier, up in the conf section).
 # Sits here, AFTER log() - a POSIX sh function must be defined
@@ -1401,7 +1429,7 @@ subheal_check(){
   # atomic claim; reclaim only by age
   if ! mkdir "$SUBHEAL_LOCK" 2>/dev/null; then
     if [ -n "$(find "$SUBHEAL_LOCK" -mmin +"$NG_SUBHEAL_STALE_MIN" 2>/dev/null)" ]; then
-      rm -rf "$SUBHEAL_LOCK" 2>/dev/null
+      ng_drop_lock "$SUBHEAL_LOCK"
       mkdir "$SUBHEAL_LOCK" 2>/dev/null || { log "SUBHEAL skipped: lock reclaim failed"; return 0; }
     else
       log "SUBHEAL skipped: refresh in flight (lock held)"
@@ -1440,7 +1468,7 @@ subheal_check(){
     fi
   fi
   if [ "$sh_hold" = 1 ]; then
-    rm -rf "$SUBHEAL_LOCK" 2>/dev/null
+    ng_drop_lock "$SUBHEAL_LOCK"
     log "SUBHEAL skipped: backoff ${sh_cur}s, next retry $(date -d "@$sh_next" '+%H:%M:%S' 2>/dev/null || echo "$sh_next")"
     return 0
   fi
@@ -1457,7 +1485,7 @@ subheal_check(){
     # `wait`, so the orphan held /tmp/nodeguard.single past the round's death
     # and the 05:10 selfupdate saw a lock nobody owned. Release it here.
     exec 9>&- 2>/dev/null
-    trap 'rm -rf "$SUBHEAL_LOCK" 2>/dev/null' EXIT INT TERM HUP
+    trap 'ng_drop_lock "$SUBHEAL_LOCK" 2>/dev/null' EXIT INT TERM HUP
     /etc/init.d/nikki update_subscription "$sh_id" > /dev/null 2>&1
     _s=$(uci -q get "nikki.$sh_id.success" 2>/dev/null)
     if [ "$_s" = "1" ]; then
@@ -1781,13 +1809,67 @@ if [ "$NG_CHECK" = "1" ]; then
   # every log line vanishes and --check still reported ok. The probe is a
   # subshell because a failed redirect on the special builtin `:` terminates
   # the shell (r10e S1/D); inside `( )` it merely sets rc, measured S1.
-  # Only the append is tested, so the existing file is not modified.
+  # F60 (v9.26): the v9.25 probe was `( : >> "$LOG" )`, which OPENED THE LOG FOR
+  # APPEND - on a first run that CREATED the file (measured: v9.25 and v9.26 both
+  # left an empty 0-byte ng.log behind after a bare --check), contradicting this
+  # block's own contract above: "touches NO lock, NO state file, NO log file".
+  # An operator running --check on a candidate BEFORE deploying it must not find
+  # the live log created/mutated by the probe. Fixed shape:
+  #   existing file -> append-open it, which writes ZERO bytes (size unchanged)
+  #   absent        -> probe ONLY the parent directory with a scratch file that
+  #                    is removed immediately; the log itself is never created
+  #   a directory   -> still FAIL_NOT_WRITABLE (case E)
   CLOGP=$LOG
-  if ( : >> "$CLOGP" ) 2>/dev/null; then
-    echo "check_log_path=ok [$CLOGP]"
-  else
-    echo "check_log_path=FAIL_NOT_WRITABLE [$CLOGP] - every log line would go to syslog only (F58)"
+  CLOGD=${CLOGP%/*}
+  case "$CLOGD" in "$CLOGP") CLOGD=. ;; esac
+  if [ -d "$CLOGP" ]; then
+    echo "check_log_path=FAIL_NOT_WRITABLE [$CLOGP] - it is a directory; every log line would go to syslog only (F58)"
     CHK_FAIL=1
+  elif [ -e "$CLOGP" ]; then
+    if ( : >> "$CLOGP" ) 2>/dev/null; then
+      echo "check_log_path=ok [$CLOGP]"
+    else
+      echo "check_log_path=FAIL_NOT_WRITABLE [$CLOGP] - every log line would go to syslog only (F58)"
+      CHK_FAIL=1
+    fi
+  else
+    CLOGPF="$CLOGD/.nglogchk.$$"
+    if ( : > "$CLOGPF" ) 2>/dev/null; then
+      rm -f "$CLOGPF" 2>/dev/null
+      echo "check_log_path=ok [$CLOGP] (absent; parent dir is writable)"
+    else
+      echo "check_log_path=FAIL_NOT_WRITABLE [$CLOGP] - parent dir [$CLOGD] is not writable; every log line would go to syslog only (F58)"
+      CHK_FAIL=1
+    fi
+  fi
+  # -- core 5 (F59b, v9.26): the LOCK path must be a shape this script can own --
+  # F59 replaced the `rm -rf` reclaim with rmdir, which is what stops a misplaced
+  # NG_LOCK from wiping real data. The cost is that ONE shape is now a permanent
+  # stall instead of an 8-minute one: a NON-EMPTY directory can never be rmdir'd,
+  # the round refuses to recurse (by design) and SKIPs on every tick forever.
+  # Measured (f59b N1/N2 on the router): the stall is real, the refusal is in the
+  # log, and --check still printed check_result=ok - i.e. the F58 mistake one
+  # layer down, where the operator's only probe says "fine" about a guard that
+  # never runs. A plain file or a symlink is unlinked by `rm -f` and an empty
+  # directory is rmdir'd, so both self-heal inside one lock threshold and are
+  # reported ok; only the non-empty dir needs a human.
+  # Read-only: nothing here creates, removes or writes the lock.
+  CLOCKP=$LOCK_DIR
+  if [ -d "$CLOCKP" ] && [ ! -L "$CLOCKP" ]; then
+    CNE=$(find "$CLOCKP" -mindepth 1 -maxdepth 1 2>/dev/null | grep -c .)
+    case "$CNE" in ''|*[!0-9]*) CNE=0 ;; esac
+    if [ "$CNE" -gt 0 ]; then
+      echo "check_lock_path=FAIL_NOT_EMPTY [$CLOCKP] entries=$CNE - a stale lock can only be rmdir'd, so every round would SKIP forever (F59)"
+      CHK_FAIL=1
+    else
+      echo "check_lock_path=ok empty-dir [$CLOCKP]"
+    fi
+  elif [ -L "$CLOCKP" ]; then
+    echo "check_lock_path=ok symlink [$CLOCKP] (unlinked by rm -f on reclaim)"
+  elif [ -e "$CLOCKP" ]; then
+    echo "check_lock_path=ok non-dir [$CLOCKP] (unlinked by rm -f on reclaim)"
+  else
+    echo "check_lock_path=ok absent [$CLOCKP]"
   fi
   if [ "$CHK_FAIL" = "1" ]; then
     echo "check_result=FAIL"
@@ -1810,8 +1892,23 @@ fi
 # ACT switch lines against one state file.
 if ! mkdir "$LOCK_DIR" 2> /dev/null; then
   if [ -n "$(find "$LOCK_DIR" -mmin +"$NG_LOCK_MIN" 2>/dev/null)" ]; then
-    rm -rf "$LOCK_DIR" 2>/dev/null
-    mkdir "$LOCK_DIR" 2>/dev/null || { log "SKIP lock contention after stale reclaim"; exit 0; }
+    # F59 (v9.26): THE RECLAIM MUST NEVER RECURSE.
+    #   The old line was `rm -rf "$LOCK_DIR"`. Measured on the router
+    #   (dyn/k1probe4.sh X1): one relocation of NG_LOCK to a real directory was
+    #   enough to have `rm -rf` destroy that directory WHOLE - 2 files and a
+    #   two-level subtree, gone in a single pass - and busybox rm offers no
+    #   root-style protection for such a path. A stale lock is meant to be an
+    #   EMPTY directory: this script only ever creates it with mkdir and only
+    #   ever releases it with rmdir (see the EXIT/signal arms), and nothing is
+    #   ever written inside it. So `rmdir` is bit-for-bit equivalent for every
+    #   legitimate stale lock and is structurally INCAPABLE of deleting a
+    #   non-empty directory. A plain file (or symlink) on the path is unlinked
+    #   with `rm -f`; that is the only shape `rmdir` cannot take.
+    #   A NON-EMPTY directory is therefore NOT our lock: rmdir fails, we refuse
+    #   to touch its contents and say so loudly instead of wiping it.
+    #   Single implementation lives in ng_drop_lock (defined next to ng_rm_tmp).
+    ng_drop_lock "$LOCK_DIR"
+    mkdir "$LOCK_DIR" 2> /dev/null || { log "SKIP lock contention after stale reclaim"; exit 0; }
   else
     log "SKIP another instance running"
     exit 0

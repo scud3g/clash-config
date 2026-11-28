@@ -1,6 +1,73 @@
 #!/bin/sh
 # ============================================================
-# nodeguard.sh v9.25 - an unwritable log path made the guard invisible:
+# nodeguard.sh v9.27 - a control byte in a LOGGED value could forge a log line:
+#                      a planted CR made `tail -f` show a fake "OK" for a round
+# Base: v9.26. All v9.26 (F59/F60) and earlier fixes retained.
+# v9.27 changes (one defect from the round-7 hostile-state matrix):
+#  F61 A CONTROL BYTE IN A READ-BACK VALUE REACHED THE LOG UNSANITISED.
+#      F48 scrubbed the WRITE side of state (LEDGER/RTS_LOG/PREV_BPS are stripped
+#      of 0x01-0x1f and 0x7f before the file is written), but the READ side took
+#      state line 2 verbatim and the first test that uses it logs both sides:
+#        log "EXT external change [$LEDGER] -> [$CUR] (manual/panel/restart), ..."
+#      So a state file written by an older tool, a restored backup, a hand edit,
+#      or a CRLF-mangled copy could inject any control byte into the log. The
+#      harm is not cosmetic: r7g G3 on the router showed a planted LEDGER with a
+#      CR making `tail -f` render a FABRICATED "OK [FAKE] bps=99999999" line
+#      inside the genuine EXT_CHANGE line, i.e. the operator's one evidence
+#      stream could be made to report a healthy switch that never happened. An
+#      ESC/CSI payload can erase or overwrite whole neighbouring lines.
+#      Measured reachability (r7c/r7d, real router):
+#        - state line 2 (LEDGER) -> 2 real ESC bytes in the log (r7c F1), 1 real
+#          CR (r7c F2); 0 of them survived in state after the write (F48 worked)
+#        - an API node name is also a carrier: now_ok gates it, but the F57 WARN
+#          RECORDS the rejected name, so 1 real ESC landed in the log (r7d Q2)
+#        - NG_GROUP_SEL and NG_LOG carrying ESC changed nothing (r7d Q1b/Q1c):
+#          both are overwritten by SECTION 1 before use
+#      A raw LF is NOT reachable this way (r7g G1/G4): `sed -n 2p` stops at the
+#      first line and the JSON parse returns only the first segment, so the
+#      exposure is CR/ESC/TAB/DEL, not line splitting - but the span used below
+#      removes LF too, which is what keeps one log entry on one physical line.
+#      Fix: log() is the SINGLE choke point (`>> "$LOG"` occurs once in this
+#      file), so the scrub goes there, CONDITIONAL on a control byte being
+#      present - a healthy round forks nothing and its log bytes are unchanged.
+#      [:cntrl:] in a case PATTERN is supported on BusyBox v1.37 (r7f A matched
+#      ESC/CR/TAB/DEL/LF); the tr SPAN is the mandatory half, because
+#      tr -d '[:cntrl:]' is a NO-OP on this build (F55). Verified on the router:
+#      the scrub removes exactly the control bytes and leaves CJK, emoji and
+#      every byte >= 0x20 intact (r7f D: 30 -> 29 bytes, only the ESC gone).
+# ------------------------------------------------------------------------
+# nodeguard.sh v9.26 - a stale lock reclaim was still destructive, and --check
+#                      created the very log file it promised not to touch
+# NOTE ON THIS BLOCK: v9.26 shipped WITHOUT a header block of its own (the
+# v9.25 block below was left as the top block). It is recorded here, from the
+# shipped code and the F59/F59b/F60 test notes, so the file's version ledger
+# stays complete - the code itself is unchanged.
+#  F59 A STALE-LOCK RECLAIM USED rm -rf ON A PATH THE CONF COULD POINT ANYWHERE.
+#      The reclaim was `rm -rf "$LOCK_DIR"`, and NG_LOCK (like NG_SUBHEAL_LOCK)
+#      is conf-overridable. A lock is an EMPTY DIRECTORY by construction - mkdir
+#      creates it, rmdir releases it, nothing is ever written inside - so rm -rf
+#      was equivalent to rmdir in the legitimate case and strictly more
+#      destructive in the illegitimate one. Measured (k1probe4 X1): one NG_LOCK
+#      relocation onto a real directory had rm -rf delete that directory WHOLE,
+#      two files and a two-level subtree, in a single pass, with no busybox guard.
+#      The same shape sat at three SUBHEAL_LOCK sites. Fix: every removal goes
+#      through ng_drop_lock() - rmdir for a directory (structurally unable to
+#      delete a non-empty one), rm -f for a file/symlink - and a foreign
+#      non-empty directory is refused LOUDLY instead of being wiped. rm -rf no
+#      longer appears in any executable statement in this file.
+#  F59b --check HAD NO LOCK-SHAPE PROBE, so the one shape it cannot own reported
+#      ok. It now reports FAIL_NOT_EMPTY with the entry count.
+#  F60 THE F58 --check LOG PROBE CREATED THE LOG FILE IT PROMISED NOT TO TOUCH.
+#      `( : >> "$LOG" )` opens for append, and opening for append creates the
+#      file. Measured by f59c S6d: a 0-byte ng.log appeared where none existed,
+#      on v9.25 and v9.26 alike, against --check's own contract ("touches NO
+#      lock, NO state file, NO log file"). Fix: if the log exists, probe it with
+#      a 0-byte append; if it does not, probe the PARENT directory with a scratch
+#      file that is removed immediately, so the log itself is never created.
+#  Verified by: f59chk.sh G (control: v9.25 wipes 2 files, v9.26 wipes none),
+#  f59edge.sh, f59b.sh (5 rounds, exactly 1 refusal each, log does not grow),
+#  f59c.sh (S1-S7 including the no-file-created assertion).
+# ------------------------------------------------------------------------
 #                      it kept switching nodes with no evidence it had run
 # Base: v9.24. All v9.24 (F57) and earlier fixes retained.
 # v9.25 changes (one defect from round R10, log-rotation coverage):
@@ -1024,7 +1091,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.26
+NG_VERSION=v9.27
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -1256,8 +1323,40 @@ OFFFILE="${NG_OFF:-/root/.nodeguard.off}"   # F10: sandboxable
 #   redirection (measured r10e S2/S3/S4); the special builtin `:` DOES (S1/D),
 #   which is why the probe below is wrapped in a subshell.
 NG_LOGF_OFF=0   # flip to 1 once the fallback has been announced this round
+# F61 (v9.27): A CONTROL BYTE IN A LOGGED VALUE COULD FORGE A LOG LINE.
+#   The write side was already scrubbed (save_state, F48: tr -d '\001-\037\177');
+#   the READ side was not. SECTION 1 takes state line 2 straight into LEDGER
+#   (`case "$SL" in LEDGER=*) LEDGER=${SL#LEDGER=} ;; esac`) and the first test
+#   that uses it logs both values verbatim:
+#     log "EXT external change [$LEDGER] -> [$CUR] ..."
+#   A CR there does more than look ugly - it rewrites what the operator sees.
+#   Measured on the router (r7g G3): a planted LEDGER carrying CR made `tail -f`
+#   render a FABRICATED "OK [FAKE] bps=99999999" line inside the genuine one,
+#   and ESC/CSI can erase or overwrite neighbouring lines outright.
+#   Same class as F57 (a control byte crossing a display/record boundary), so it
+#   gets the same remedy at the one place every line passes through.
+#   Facts this rests on (probes r7c/r7d/r7f/r7g, real router, not inference):
+#     - log() is the ONLY writer: `>> "$LOG"` occurs exactly once in this file,
+#       here; the --check probe is the other site and it is commented out (F60).
+#     - reachable carriers are LEDGER (state line 2) and any API-supplied node
+#       name echoed by a WARN - now_ok RECORDS a rejected name, it does not drop
+#       it silently (r7d Q2 measured 1 real ESC in the log that way).
+#     - a raw LF cannot arrive this way: `sed -n 2p` stops at the first line and
+#       the JSON parser yields only the first segment (r7g G1/G4), so the real
+#       exposure is CR / ESC / TAB / DEL and friends, not line splitting.
+#   The scrub is CONDITIONAL on purpose: a healthy round carries no control byte,
+#   so the common path forks nothing and stays bit-for-bit identical (case
+#   pattern matching needs no process). [:cntrl:] inside a case PATTERN works on
+#   BusyBox v1.37 (r7f A: ESC/CR/TAB/DEL/LF all matched). The tr SPAN is the
+#   mandatory half (F55: tr -d '[:cntrl:]' is a NO-OP on this build); the span
+#   also takes LF, which enforces one physical line per log entry.
+#   DO NOT swap the span for a character class, and DO NOT drop the case guard
+#   for an unconditional pipe - that would add a fork to every single log line.
 log(){
   _lmsg="$1"
+  case "$_lmsg" in
+    *[[:cntrl:]]*) _lmsg=$(printf '%s' "$_lmsg" | tr -d '\001-\037\177') ;;
+  esac
   if printf '%s %s\n' "$(date '+%m-%d %H:%M:%S')" "$_lmsg" >> "$LOG"; then
     return 0
   fi
@@ -1908,7 +2007,16 @@ if ! mkdir "$LOCK_DIR" 2> /dev/null; then
     #   to touch its contents and say so loudly instead of wiping it.
     #   Single implementation lives in ng_drop_lock (defined next to ng_rm_tmp).
     ng_drop_lock "$LOCK_DIR"
-    mkdir "$LOCK_DIR" 2> /dev/null || { log "SKIP lock contention after stale reclaim"; exit 0; }
+    # F61b (v9.27): WORDING ONLY. The old message was "SKIP lock contention
+    # after stale reclaim", which reads as if the reclaim had succeeded. It has
+    # not: reaching this line means the mkdir STILL failed right after it, and
+    # there are two very different reasons - (a) ng_drop_lock REFUSED because
+    # the path is a foreign non-empty directory (the F59 refusal is logged one
+    # line above, with the exact path), or (b) a racing round re-created the
+    # lock between our rmdir and our mkdir. The old text asserted (b) in both
+    # cases. This line now states only what is true either way, and the reason
+    # is always visible in the line above it. No control flow changed.
+    mkdir "$LOCK_DIR" 2> /dev/null || { log "SKIP lock contention: stale reclaim did not free the path (reason on the line above)"; exit 0; }
   else
     log "SKIP another instance running"
     exit 0

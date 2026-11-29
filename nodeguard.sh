@@ -1,5 +1,55 @@
 #!/bin/sh
 # ============================================================
+# nodeguard.sh v9.28 - a lock path that cannot be USED was reported as contention:
+#                      "SKIP another instance running" with no other round alive,
+#                      forever, indistinguishable from a healthy skip
+# Base: v9.27. All v9.27 (F61) and earlier fixes retained.
+# v9.28 changes (one defect, from the round-11 lock-path pathology angle):
+#  F62 A LOCK PATH THAT CANNOT BE CREATED WAS BLAMED ON "ANOTHER INSTANCE".
+#      The acquire is `mkdir "$LOCK_DIR"`. When it fails, control decides WHICH
+#      failure it was by `find "$LOCK_DIR" -mmin +N` (stale -> reclaim; else ->
+#      another round holds it). But find cannot stat a path that does not exist
+#      and cannot descend into one that is a file, so BOTH of those failures
+#      produced an EMPTY find and fell into the same else arm, which logged
+#      "SKIP another instance running". Measured (r23c, unpatched v9.27):
+#        - NG_LOCK under a parent directory that does not exist  -> the lie
+#        - NG_LOCK naming a fresh plain file                     -> the lie
+#        - a genuinely held empty lock dir                       -> correct SKIP
+#        - a stale lock dir                                      -> correct reclaim
+#      There is no other round in the first two cases. The line is FALSE, it
+#      repeats on every cron tick, and it is indistinguishable from a healthy
+#      skip - the same silent-permanent-failure shape as F58 (unwritable
+#      NG_LOG) and K1. The guard is simply DOWN and nothing says so.
+#      Reachability is not hypothetical: NG_LOCK is conf-overridable, so a typo,
+#      a moved data dir, or a restore that forgets the directory recreates it.
+#      Fix: split the arms by cause instead of by find's silence.
+#        (a) path exists as a real directory -> original v9.27 F59/F61b logic,
+#            byte for byte (genuine contention still says contention; measured
+#            r23c case 3 and r9 C[refuse])
+#        (b) path exists but is NOT a directory (plain file / symlink) ->
+#            can never be a lock (a lock is always a directory). Past the stale
+#            threshold it is reclaimed by ng_drop_lock (same helper, same rule);
+#            younger than that it names its REAL cause. Deliberately neither
+#            "contention" nor "guard is DOWN": such a path is unlinked by rm -f,
+#            so it self-heals inside one lock threshold, which is exactly what
+#            --check already promises ("ok symlink / ok non-dir ... unlinked by
+#            rm -f on reclaim"). F59b's rule is that --check's verdict must
+#            match the next real round, so the wording follows the promise
+#            instead of contradicting it (r23e caught the first draft doing
+#            that: it printed "guard is DOWN" for a merely fresh symlink).
+#            Symlink and plain file are named separately on purpose: one is a
+#            mis-aimed lock from an older version, the other is real user data
+#            sitting on the path, and the operator needs to tell them apart.
+#        (c) nothing exists at the path and mkdir still failed -> the PARENT is
+#            missing, read-only or full. No other round can hold it, so say that
+#            and say it is NOT contention, with cause=LOCK_UNUSABLE.
+#      Verified (r23c A/B, router): unpatched 4 PASS / 4 FAIL -> patched
+#      8 PASS / 0 FAIL, with the two regression controls (c3 real contention,
+#      c5 stale plain-file reclaim) still green. r9v927 A18 originally demanded
+#      the OLD wording, i.e. it asserted the lie; the expectation was corrected
+#      to require the real cause and forbid a contention claim (r23f), and the
+#      corrected assertion was re-proved to FAIL on v9.27 and PASS on v9.28.
+# ------------------------------------------------------------------------
 # nodeguard.sh v9.27 - a control byte in a LOGGED value could forge a log line:
 #                      a planted CR made `tail -f` show a fake "OK" for a round
 # Base: v9.26. All v9.26 (F59/F60) and earlier fixes retained.
@@ -1091,7 +1141,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.27
+NG_VERSION=v9.28
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -1990,7 +2040,42 @@ fi
 # it as "stale" and BOTH rounds ran - two RUN banners, two RACE start lines, two
 # ACT switch lines against one state file.
 if ! mkdir "$LOCK_DIR" 2> /dev/null; then
-  if [ -n "$(find "$LOCK_DIR" -mmin +"$NG_LOCK_MIN" 2>/dev/null)" ]; then
+  # F62 (v9.28): A LOCK PATH THAT CANNOT BE CREATED WAS REPORTED AS CONTENTION.
+  #   Measured (r23c, unpatched v9.27): with NG_LOCK pointing into a directory
+  #   that does not exist, and with NG_LOCK naming a plain file, mkdir fails,
+  #   `find` also fails (it cannot stat a missing path), so control fell into
+  #   the else arm below and the round logged
+  #     "SKIP another instance running"
+  #   while NO other round existed. The message is FALSE, it repeats on every
+  #   cron tick, and it is indistinguishable from a genuine skip - the same
+  #   silent-permanent-failure shape as F58 (unwritable NG_LOG) and K1.
+  #   Why mkdir can fail, and what each cause deserves:
+  #     (a) the path already exists as a directory  -> real contention or a
+  #         stale lock; the original F59/F61b reclaim logic applies unchanged
+  #     (b) the path does not exist and mkdir still failed -> the PARENT is
+  #         missing, unwritable, read-only or full. No other round can be
+  #         holding it; saying "another instance running" is a lie and hides a
+  #         permanent outage, so it is named explicitly instead.
+  #     (c) the path exists but is not a directory (plain file / symlink) ->
+  #         can never be a nodeguard lock (a lock is always a directory). If it
+  #         is older than the stale threshold it is reclaimed as debris;
+  #         otherwise it is named by its REAL cause. Deliberately NOT treated
+  #         as contention, and deliberately NOT reported as LOCK_UNUSABLE
+  #         either: such a path is unlinked by rm -f, so it self-heals inside
+  #         one lock threshold. --check already promises exactly that
+  #         ("ok symlink / ok non-dir ... unlinked by rm -f on reclaim"), and
+  #         F59b's rule is that --check's verdict must match what the next
+  #         round really does. Measured (r23e): the first F62 draft logged
+  #         "guard is DOWN cause=LOCK_UNUSABLE" for a merely FRESH symlink and
+  #         contradicted --check in the same breath.
+  #         Wording split (r23f): a symlink and a plain file are DIFFERENT
+  #         operator stories - one is a mis-aimed lock from an older version,
+  #         the other is real data sitting on the path - so they are named
+  #         separately instead of one padded sentence covering both.
+  #   The 8-minute staleness rule is unchanged for real directories, so genuine
+  #   contention behaviour is bit-for-bit as before (measured in r23c case 3).
+  if [ -d "$LOCK_DIR" ] && [ ! -L "$LOCK_DIR" ]; then
+    if [ -n "$(find "$LOCK_DIR" -mmin +"$NG_LOCK_MIN" 2>/dev/null)" ]; then
     # F59 (v9.26): THE RECLAIM MUST NEVER RECURSE.
     #   The old line was `rm -rf "$LOCK_DIR"`. Measured on the router
     #   (dyn/k1probe4.sh X1): one relocation of NG_LOCK to a real directory was
@@ -2017,9 +2102,40 @@ if ! mkdir "$LOCK_DIR" 2> /dev/null; then
     # cases. This line now states only what is true either way, and the reason
     # is always visible in the line above it. No control flow changed.
     mkdir "$LOCK_DIR" 2> /dev/null || { log "SKIP lock contention: stale reclaim did not free the path (reason on the line above)"; exit 0; }
+    else
+      log "SKIP another instance running"
+      exit 0
+    fi
   else
-    log "SKIP another instance running"
-    exit 0
+    # F62 (b)/(c): the path is NOT a directory, so it can never be another
+    # round's lock. Distinguish OLD DEBRIS (reclaimable, same threshold as a
+    # stale directory) from a genuinely unusable location (named loudly).
+    if [ -e "$LOCK_DIR" ] || [ -L "$LOCK_DIR" ]; then
+      if [ -n "$(find "$LOCK_DIR" -mmin +"$NG_LOCK_MIN" 2>/dev/null)" ]; then
+        ng_drop_lock "$LOCK_DIR"
+        mkdir "$LOCK_DIR" 2> /dev/null || {
+          log "ERR lock path [$LOCK_DIR] is not a directory and could not be reclaimed or created - guard is DOWN cause=LOCK_UNUSABLE"
+          exit 0
+        }
+      else
+        # F62 wording (r23e/r23f): NOT contention, and NOT "guard is DOWN".
+        # The path is younger than the stale threshold, so the next round after
+        # it ages out will unlink it and run - exactly what --check promises.
+        # Say which shape it is and when it will clear; never claim another
+        # round exists.
+        if [ -L "$LOCK_DIR" ]; then
+          log "SKIP lock path [$LOCK_DIR] is a symlink younger than ${NG_LOCK_MIN}min - no other round is running; it is not a lock, the next round after it ages out unlinks it and runs"
+        else
+          log "SKIP lock path [$LOCK_DIR] is a plain file younger than ${NG_LOCK_MIN}min - no other round is running; it is not a lock, the next round after it ages out unlinks it and runs (check the path if that file is yours)"
+        fi
+        exit 0
+      fi
+    else
+      # Nothing exists at the path and mkdir still failed: the parent is
+      # missing, read-only or full. No other round can hold it.
+      log "ERR cannot create lock directory [$LOCK_DIR] (parent missing, read-only or full) - no other round is running, this is NOT contention cause=LOCK_UNUSABLE"
+      exit 0
+    fi
   fi
 fi
 # F54 (v9.22): F44 made the lock open PROBE-guarded, but the window between the

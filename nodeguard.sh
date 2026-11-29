@@ -1,8 +1,46 @@
 #!/bin/sh
 # ============================================================
+# nodeguard.sh v9.29 - the SUBHEAL lock had the same lie F62 fixed for the
+#                       main lock: a fresh plain file on the path printed
+#                       "refresh in flight (lock held)" forever
+# Base: v9.28. All v9.28 (F62) and earlier fixes retained.
+# v9.29 changes (one defect, found by the round-12 (R25) static re-scan and
+# qualified script-level with the verbatim-extracted subheal_check):
+#  F63 THE SUBHEAL LOCK REPEATED THE F62 LIE, ONE LEVEL DOWN.
+#      The acquire is `mkdir "$SUBHEAL_LOCK"`, decided by
+#      `find "$SUBHEAL_LOCK" -mmin +N` exactly like the main lock was. A
+#      plain file or symlink on the path (NG_SUBHEAL_LOCK is conf-overridable,
+#      and the F59 audit already flagged the three SUBHEAL sites as equally
+#      reachable as NG_LOCK) makes find silent for a FRESH file, so the arm
+#      printed "SUBHEAL skipped: refresh in flight (lock held)" while NO
+#      refresh was in flight. Measured (r25_f63f, router, verbatim function):
+#        - fresh plain file on the path      -> the lie (lock never created,
+#          no child spawned; repeats every round until the file ages out)
+#        - genuinely held empty lock dir     -> the same line (valid skip)
+#        - absent path                       -> correct background refresh
+#      The first and second cases are byte-identical, so an operator cannot
+#      tell a healthy skip from a permanently dead subscription heal - the
+#      same silent-permanent-failure shape as F58/K1/F62. Fix: apply the F62
+#      three-arm structure to this lock too:
+#        (a) real directory -> original stale-reclaim/lock-held logic,
+#            byte for byte (a held lock still says lock held)
+#        (b) exists but not a directory -> past the stale threshold reclaim
+#            via ng_drop_lock (same helper, same rule); younger than that, name
+#            the REAL shape (file vs symlink), say no refresh is in flight and
+#            that the next round after it ages out reclaims it. No age claim
+#            in the wording: busybox `-mmin +N` matches at >= (N+1)*60s
+#            (measured), so any "younger than Nmin" claim is false across the
+#            N..N+1 window (GNU findutils differs on this).
+#        (c) nothing exists and mkdir still failed (read-only or full parent;
+#            missing parent is pre-handled by F31c) -> say so loudly,
+#            cause=LOCK_UNUSABLE, never claim contention.
+#      Control-flow note: arms (b)/(c) only diverge from v9.28 on paths where
+#      the lock is unusable, so every healthy heal is unchanged.
+# ------------------------------------------------------------------------
+# ============================================================
 # nodeguard.sh v9.28 - a lock path that cannot be USED was reported as contention:
 #                      "SKIP another instance running" with no other round alive,
-#                      forever, indistinguishable from a healthy skip
+#                       forever, indistinguishable from a healthy skip
 # Base: v9.27. All v9.27 (F61) and earlier fixes retained.
 # v9.28 changes (one defect, from the round-11 lock-path pathology angle):
 #  F62 A LOCK PATH THAT CANNOT BE CREATED WAS BLAMED ON "ANOTHER INSTANCE".
@@ -1141,7 +1179,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.28
+NG_VERSION=v9.29
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -1576,12 +1614,51 @@ subheal_check(){
       || { log "ERR SUBHEAL cannot create $(dirname "$SUBHEAL_LOCK"), skip cause=NO_TMPDIR"; return 0; }
   fi
   # atomic claim; reclaim only by age
+  # F63 (v9.29): THIS LOCK HAD THE SAME LIE F62 FIXED FOR THE MAIN LOCK.
+  #   Measured (r25_f63f, router, verbatim-extracted function): a FRESH plain
+  #   file on NG_SUBHEAL_LOCK made mkdir fail, find stayed silent, and the
+  #   round logged "refresh in flight (lock held)" with NO refresh running -
+  #   byte-identical to a genuinely held lock, i.e. a permanently dead heal
+  #   is indistinguishable from a healthy skip on every round until the file
+  #   happens to age out. Conf-overridable path, same reachability as NG_LOCK
+  #   (F59 audit). Fix: the F62 three-arm structure, adapted here - the
+  #   parent is already guaranteed by F31c above, so arm (c) only needs the
+  #   read-only/full case.
   if ! mkdir "$SUBHEAL_LOCK" 2>/dev/null; then
-    if [ -n "$(find "$SUBHEAL_LOCK" -mmin +"$NG_SUBHEAL_STALE_MIN" 2>/dev/null)" ]; then
-      ng_drop_lock "$SUBHEAL_LOCK"
-      mkdir "$SUBHEAL_LOCK" 2>/dev/null || { log "SUBHEAL skipped: lock reclaim failed"; return 0; }
+    if [ -d "$SUBHEAL_LOCK" ] && [ ! -L "$SUBHEAL_LOCK" ]; then
+      # (a) a directory: a real lock - held or stale, as before
+      if [ -n "$(find "$SUBHEAL_LOCK" -mmin +"$NG_SUBHEAL_STALE_MIN" 2>/dev/null)" ]; then
+        ng_drop_lock "$SUBHEAL_LOCK"
+        mkdir "$SUBHEAL_LOCK" 2>/dev/null || { log "SUBHEAL skipped: lock reclaim failed"; return 0; }
+      else
+        log "SUBHEAL skipped: refresh in flight (lock held)"
+        return 0
+      fi
+    elif [ -e "$SUBHEAL_LOCK" ] || [ -L "$SUBHEAL_LOCK" ]; then
+      # (b) not a directory: never a lock by construction. Old debris is
+      #     reclaimed at the same threshold; a fresh one is named by its real
+      #     shape - no refresh is in flight. No age claim in the message:
+      #     busybox -mmin +N matches at >= (N+1)*60s (measured), so "younger
+      #     than Nmin" would be false across the whole N..N+1 window.
+      if [ -n "$(find "$SUBHEAL_LOCK" -mmin +"$NG_SUBHEAL_STALE_MIN" 2>/dev/null)" ]; then
+        ng_drop_lock "$SUBHEAL_LOCK"
+        mkdir "$SUBHEAL_LOCK" 2>/dev/null || {
+          log "ERR subheal lock path [$SUBHEAL_LOCK] is not a directory and could not be reclaimed or created - no refresh is in flight, this is NOT contention cause=LOCK_UNUSABLE"
+          return 0
+        }
+      else
+        if [ -L "$SUBHEAL_LOCK" ]; then
+          log "SKIP subheal lock path [$SUBHEAL_LOCK] is a symlink, not a lock - no refresh is in flight; the next round after it ages out unlinks it and refreshes"
+        else
+          log "SKIP subheal lock path [$SUBHEAL_LOCK] is a plain file, not a lock - no refresh is in flight; the next round after it ages out unlinks it and refreshes (check the path if that file is yours)"
+        fi
+        return 0
+      fi
     else
-      log "SUBHEAL skipped: refresh in flight (lock held)"
+      # (c) nothing at the path, mkdir still failed: the parent is read-only
+      #     or full (missing parent is pre-handled by F31c). No refresh can
+      #     be in flight; say so loudly.
+      log "ERR cannot create subheal lock [$SUBHEAL_LOCK] (parent read-only or full) - no refresh is in flight, this is NOT contention cause=LOCK_UNUSABLE"
       return 0
     fi
   fi
@@ -2018,7 +2095,65 @@ if [ "$NG_CHECK" = "1" ]; then
   elif [ -e "$CLOCKP" ]; then
     echo "check_lock_path=ok non-dir [$CLOCKP] (unlinked by rm -f on reclaim)"
   else
-    echo "check_lock_path=ok absent [$CLOCKP]"
+    # F64 (v9.29): "ok absent" was a lie for a path whose PARENT cannot hold a
+    # lock. Measured (r29f G1, router): with NG_LOCK=/tmp/x/nodir/mainlock the
+    # round logs "ERR ... cause=LOCK_UNUSABLE" every tick (guard DOWN, F62
+    # arm (c)) while --check printed "ok absent" and check_result=ok rc=0 -
+    # the same check-says-fine-about-a-dead-guard shape as F58 (unwritable
+    # NG_LOG) and F59b (non-empty dir), one layer down: the path SHAPE was
+    # owned but the reachability of its parent was not. Probe the parent the
+    # same way the round reaches it (mkdir): a missing/unwritable parent means
+    # the very first mkdir fails, and that needs a human, not "ok".
+    CPAR=$(dirname "$CLOCKP")
+    if [ -d "$CPAR" ] && [ -x "$CPAR" ] && [ -w "$CPAR" ]; then
+      echo "check_lock_path=ok absent [$CLOCKP]"
+    else
+      echo "check_lock_path=FAIL_PARENT [$CLOCKP] parent [$CPAR] is missing, non-directory or unwritable - every round would die at lock creation cause=LOCK_UNUSABLE (F64)"
+      CHK_FAIL=1
+    fi
+  fi
+  # F64 (v9.29): SUBHEAL_LOCK had NO probe at all. Measured (r29 B5, router):
+  # a non-empty directory on NG_SUBHEAL_LOCK makes every round log "SUBHEAL
+  # skipped: lock reclaim failed" - the heal is permanently dead - while
+  # --check says nothing about it and exits rc=0. That violates F59b's rule
+  # (the operator's only probe must own every shape the round will meet), so
+  # mirror the main-lock probe, one shape class out: a NON-EMPTY dir is the
+  # only permanent stall (reclaim refuses); everything else self-heals inside
+  # one threshold (file/symlink unlinked, empty dir rmdir'd, absent created,
+  # missing parent auto-created by F31c mkdir -p). Read-only: find counts.
+  if [ "$NG_SUBHEAL" = "1" ] && [ -n "${SUBHEAL_LOCK:-}" ]; then
+    CSHP="$SUBHEAL_LOCK"
+    if [ -d "$CSHP" ] && [ ! -L "$CSHP" ]; then
+      CSHNE=$(find "$CSHP" -mindepth 1 -maxdepth 1 2>/dev/null | grep -c .)
+      case "$CSHNE" in ''|*[!0-9]*) CSHNE=0 ;; esac
+      if [ "$CSHNE" -gt 0 ]; then
+        echo "check_subheal_path=FAIL_NOT_EMPTY [$CSHP] entries=$CSHNE - the subscription heal would be skipped on every round forever (F64)"
+        CHK_FAIL=1
+      else
+        echo "check_subheal_path=ok empty-dir [$CSHP]"
+      fi
+    elif [ -L "$CSHP" ]; then
+      echo "check_subheal_path=ok symlink [$CSHP] (unlinked by rm -f on reclaim)"
+    elif [ -e "$CSHP" ]; then
+      echo "check_subheal_path=ok non-dir [$CSHP] (unlinked by rm -f on reclaim)"
+    else
+      # absent: the round's F31c mkdir -p recreates the parent on demand, so a
+      # missing parent is HEALTHY here (unlike the main lock, above). The only
+      # dead shape is an ancestor that cannot be created either. Walk up to the
+      # NEAREST EXISTING ancestor and stop there (r29i: a file buried mid-chain
+      # used to be walked past with ! -d and the check still said ok while the
+      # round died at NO_TMPDIR every tick); a non-directory or unwritable
+      # ancestor blocks mkdir -p at any depth. Read-only walk.
+      CSHPAR=$(dirname "$CSHP")
+      CSHANC="$CSHPAR"
+      while [ ! -e "$CSHANC" ] && [ "$CSHANC" != "/" ]; do CSHANC=$(dirname "$CSHANC"); done
+      if [ -d "$CSHANC" ] && [ -x "$CSHANC" ] && [ -w "$CSHANC" ]; then
+        echo "check_subheal_path=ok absent [$CSHP] (parent is recreated by mkdir -p when needed)"
+      else
+        echo "check_subheal_path=FAIL_ANCESTOR [$CSHP] nearest existing ancestor [$CSHANC] is not a writable directory - every heal would die at F31c cause=NO_TMPDIR (F64)"
+        CHK_FAIL=1
+      fi
+    fi
   fi
   if [ "$CHK_FAIL" = "1" ]; then
     echo "check_result=FAIL"

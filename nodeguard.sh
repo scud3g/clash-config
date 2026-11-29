@@ -1,5 +1,114 @@
 #!/bin/sh
 # ============================================================
+# nodeguard.sh v9.31 - a state path that is not a usable regular file was
+#                       "saved" into a directory (nothing accumulated, ever) or
+#                       silently replaced (a working symlink became a plain file)
+# v9.31 changes (two defects, both found by the R39/R40 state-path and conf
+# audits on the router with the real round plus a fake delay API):
+#
+#  F66 A DIRECTORY ON THE STATE PATH MADE save_state A SILENT NO-OP FOREVER.
+#      save_state writes "$STATE.tmp" and then `mv "$STATE.tmp" "$STATE"`.
+#      When $STATE is a DIRECTORY, busybox `mv file dir` is not an error - it
+#      MOVES the file INTO the directory (measured: rc=0, dir/state.tmp appears).
+#      So the write "succeeded", the 4-line contract was never violated in any
+#      way the script could see, and the round ran to completion with rc=0 and
+#      no ERR/WARN. The state file simply never existed:
+#        - [ -f "$STATE" ] is false at SECTION 1, so every round started from
+#          FAIL_N=0 / LAST_TS=0 / RACE_TS=0 / PREV_BPS=0;
+#        - every save_state then re-wrote $STATE/state.tmp (overwriting itself),
+#          so the file kept the LAST round's content and nothing accumulated.
+#      Effect on a real deployment: the 2-hit FAIL_N counter can never reach 2,
+#      so a dead node is never switched; RACE_TS is always 0, so the race
+#      cooldown and the race budget never apply; PREV_BPS resets, so the F26/F34
+#      spike rule is fed a fresh baseline each round. Same silent-permanent-
+#      failure shape as F58/F62/F63/F64, and --check actively LIED about it:
+#      it printed "check_state_file=absent (first run would initialise it)"
+#      while the path was occupied by a directory that would never accept a
+#      state file.
+#      Reachable without malice: a restored/untarred backup, a hand-made
+#      directory at the path, a second tool using the same path, or an operator
+#      "moving state out of the way" with `mkdir`. NG_STATE is conf-overridable
+#      (F59 flagged the same class of reachability), so the path is not
+#      guaranteed to be a file.
+#      Fix - DETECT, RECLAIM ONLY THE PROVABLY-SAFE SHAPE, AND NEVER LIE:
+#        (a) an EMPTY directory at the state path is reclaimed at round start
+#            with `rmdir` (structurally unable to delete anything: an empty
+#            directory has nothing to lose - the same argument and the same
+#            helper rule as ng_drop_lock for the lock path). The round then
+#            proceeds normally and the state is re-initialised, exactly as a
+#            first run does.
+#        (b) a NON-EMPTY directory is NOT touched - it is somebody's data. The
+#            round says so loudly with cause=STATE_UNUSABLE and SKIPS instead of
+#            running blind: running would guarantee that no counter, no cooldown
+#            and no baseline survives, so a "successful" round would be worse
+#            than an honest skip. Exit stays 0 (a skip, like every other
+#            precondition arm) so cron does not record a failed job.
+#        (c) --check reports check_state_file=FAIL for BOTH shapes (it is a
+#            read-only probe and must not reclaim anything) and raises CHK_FAIL
+#            so the verdict is not "ok".
+#      ORDER NOTE: the reclaim runs AFTER the single-instance lock is held (it is
+#      a mutation) and BEFORE SECTION 1 reads the state, so a normal file path is
+#      untouched: [ -d "$STATE" ] is false for every healthy deployment and the
+#      arm costs one test.
+#
+#  F67 ANY OTHER NON-REGULAR SHAPE ON THE STATE PATH WAS SILENTLY UNLINKED -
+#      INCLUDING A SYMLINK THAT WAS DOING ITS JOB.
+#      F66 closed the DIRECTORY case. The same `mv STATE.tmp STATE` also
+#      replaces every other node type, because mv REPLACES the directory entry:
+#        - symlink -> regular file : the LINK is gone, the target untouched, so
+#          an operator who pointed NG_STATE at a tmpfs target (the documented
+#          reason to override it) silently loses that indirection and the state
+#          starts living on flash instead;
+#        - FIFO / unix socket / device node / dangling symlink : the node is
+#          replaced by a regular file. For a FIFO with a live reader, that
+#          reader is ORPHANED - measured: round rc=0 in 3s, reader blocked
+#          forever on a FIFO nobody can ever write to again.
+#      Measured on the router (r40d, all seven shapes, real round, fake API):
+#        every non-regular shape -> replaced with a regular file, ZERO log lines
+#        (no WARN, no ERR), round rc=0, and --check printed either
+#        "present" or "absent (first run would initialise it)" - i.e. rc=0.
+#      That is the same silent-permanent shape F58/F62/F63/F64/F66 remove, and it
+#      is worse for a symlink: a WORKING configuration is silently converted into
+#      a different one, with nothing in the log to explain it.
+#      Reachable without malice: a state file on tmpfs via a symlink (the usual
+#      reason for NG_STATE at all), a restored backup that brought the link but
+#      not the target, an operator making a FIFO to watch the file live.
+#      Fix - keep the indirection, and refuse the shapes that cannot work:
+#        (a) a SYMLINK whose target resolves to a regular file (or to nothing -
+#            a dangling link is unlinked and re-initialised like a first run) is
+#            FOLLOWED: save_state writes the temp next to the RESOLVED target and
+#            moves it there, so the link keeps existing and keeps pointing at the
+#            live state. A link into a missing DIRECTORY is named loudly and the
+#            round skips rather than writing somewhere unintended.
+#        (b) FIFO / socket / device: not a state store this script can write
+#            without destroying the node, so say so with cause=STATE_UNUSABLE and
+#            skip. Nothing is unlinked.
+#        (c) --check reports all of them (FAIL for the unusable ones, and a
+#            clearly-labelled follow for a working symlink) instead of "absent".
+#      Implementation note: the resolved path is carried in ST_WRITE, which
+#      save_state uses for the temp name as well (same directory => the rename
+#      stays atomic). ST_WRITE defaults to $STATE, so a plain file path takes the
+#      original code path byte for byte. Names are ST_-prefixed on purpose: F49
+#      explains why a helper must not use plain single-underscore names.
+# ============================================================
+# nodeguard.sh v9.30 - the T-format subscription stamp (F65):
+#  F65 A T-SEPARATED ISO STAMP WAS READ AS "UNPARSEABLE", SO A FRESH
+#      SUBSCRIPTION REFRESHED ITSELF EVERY 5 MINUTES.
+#      nikki's update_subscription writes the uci stamp in BOTH formats:
+#      "2026-11-29 15:30:01" (space) and "2026-11-29T07:49:53" (T). busybox
+#      date -d rejects the T form (rc!=0, empty). The parse fell into the
+#      unparseable arm, which is fail-safe toward HEALING - so a perfectly
+#      healthy, minutes-old subscription was re-fetched every cron tick.
+#      Production evidence (11-29): space-format stamps refreshed at 6h
+#      intervals as designed; the four T-format stamps in the log triggered
+#      refreshes 44min/4min/5min/20min apart, i.e. ~72x the intended API and
+#      traffic load. Same silent shape family as F58/F62/F63/F64 but pointed
+#      the OTHER way: not a dead heal that says nothing, a heal that never
+#      stops. Fix: normalize the single "T" date/time separator to a space
+#      BEFORE the parse (tr 'T' ' ' is safe here: a legal stamp carries no
+#      other uppercase T; garbage keeps failing, future stamps keep healing,
+#      the fail-safe arms are untouched).
+# ============================================================
 # nodeguard.sh v9.29 - the SUBHEAL lock had the same lie F62 fixed for the
 #                       main lock: a fresh plain file on the path printed
 #                       "refresh in flight (lock held)" forever
@@ -1179,7 +1288,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.29
+NG_VERSION=v9.31
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -1393,6 +1502,11 @@ STATE="${NG_STATE:-/root/.nodeguard.state}"
 LOG="${NG_LOG:-/root/nodeguard.log}"
 LOCK_DIR="${NG_LOCK:-/tmp/nodeguard_v9.lock}"   # F12: sandboxable lock (default unchanged)
 OFFFILE="${NG_OFF:-/root/.nodeguard.off}"   # F10: sandboxable
+# F67 (v9.31): the path save_state actually writes. It is $STATE for every shape
+# the script owns directly; a working symlink is FOLLOWED, so ST_WRITE becomes
+# the resolved target and the link keeps pointing at the live state. Defaulting
+# here (not only in the guard below) means save_state can never see it unset.
+ST_WRITE="$STATE"
 # F58 (v9.25): A LOG PATH THAT CANNOT BE WRITTEN MADE THE GUARD INVISIBLE.
 #   Measured on the router (probes r10b E3/E4 and r10d) with NG_LOG in a
 #   directory that does not exist, and with NG_LOG pointing at a directory:
@@ -1592,6 +1706,11 @@ subheal_check(){
   # file is as fatal as a missing one: the core would fail to parse it.
   if [ "$sh_ok" = "1" ] && [ -n "$sh_upd" ] && [ -s "$sh_f" ]; then
     local sh_upd_ts sh_age
+    # F65 (v9.30): busybox date -d rejects the ISO "T" separator; nikki writes
+    # both "Y-M-D H:M:S" and "Y-M-DTH:M:S" stamps. Normalize T->space so a
+    # fresh T-format stamp parses as fresh instead of falling into the
+    # unparseable->heal arm (measured: ~72x refresh amplification in prod).
+    case "$sh_upd" in *T*) sh_upd=$(printf '%s' "$sh_upd" | tr 'T' ' ') ;; esac
     sh_upd_ts=$(date -d "$sh_upd" +%s 2>/dev/null)
     case "$sh_upd_ts" in
       ''|*[!0-9]*) : ;;   # unparseable -> fall through to heal
@@ -1963,8 +2082,42 @@ if [ "$NG_CHECK" = "1" ]; then
     echo "check_providers_api=DOWN (round would use the M5 degraded keyword-only filter)"
   fi
   # -- info: cooldown + budget from the state file (READ ONLY, no save) --
+  # F66 (v9.31): a DIRECTORY on this path used to be reported as
+  # "absent (first run would initialise it)", which is a lie in the one probe an
+  # operator consults. --check is read-only, so it must NOT reclaim anything
+  # (the round does that); it must simply say the path is unusable and FAIL.
+  # F67 (v9.31): the same lie covered every OTHER non-regular shape (symlink to a
+  # file, dangling symlink, FIFO, socket, device). A symlink whose target is (or
+  # can become) a regular file is legitimate and is FOLLOWED by the round, so it
+  # is reported as a follow, not as a failure.
   CFAIL=0; CTS=0; CRACE=0; CRTS=""
-  if [ -f "$STATE" ]; then
+  # The verdicts below follow the ROUND's dispatch exactly, shape for shape: a
+  # probe that says "FAIL, the round will refuse" about a shape the round actually
+  # self-heals (or the reverse) is the F45/F46 diagnostic-lies failure again.
+  if [ -L "$STATE" ]; then
+    CST_T=$(readlink -f "$STATE" 2>/dev/null)
+    if [ -z "$CST_T" ]; then
+      echo "check_state_file=FAIL [$STATE] is a SYMLINK that cannot be resolved (missing directory in its chain, or a link loop) - the round refuses to run cause=STATE_UNUSABLE; repair or remove the link."
+      CHK_FAIL=1
+    elif [ -d "$CST_T" ]; then
+      echo "check_state_file=FAIL [$STATE] is a symlink to a DIRECTORY [$CST_T] - save_state's mv would drop state.tmp INSIDE it; the round refuses to run cause=STATE_UNUSABLE."
+      CHK_FAIL=1
+    elif [ -p "$CST_T" ] || [ -S "$CST_T" ] || [ -b "$CST_T" ] || [ -c "$CST_T" ]; then
+      echo "check_state_file=FAIL [$STATE] is a symlink to a special file [$CST_T] (fifo/socket/device) - not usable as a state store; the round refuses to run cause=STATE_UNUSABLE."
+      CHK_FAIL=1
+    elif [ -f "$CST_T" ]; then
+      echo "check_state_file=follows symlink -> [$CST_T] (the round keeps the link and writes the target)"
+    else
+      echo "check_state_file=dangling symlink -> [$CST_T] (target absent; the round removes the LINK only, leaves any target alone, and re-initialises the state at [$STATE])"
+    fi
+  elif [ -d "$STATE" ]; then
+    if [ -n "$(ls -A "$STATE" 2>/dev/null)" ]; then
+      echo "check_state_file=FAIL [$STATE] is a NON-EMPTY directory - save_state's mv would drop state.tmp INSIDE it and the state would never update; the round refuses to run cause=STATE_UNUSABLE. Move that directory aside."
+    else
+      echo "check_state_file=FAIL [$STATE] is an EMPTY directory - save_state's mv would drop state.tmp INSIDE it and the state would never update; the round reclaims it with rmdir on the next start."
+    fi
+    CHK_FAIL=1
+  elif [ -f "$STATE" ]; then
     S1V=$(sed -n 1p "$STATE"); S3V=$(sed -n 3p "$STATE")
     case "$S1V" in
       v9:*) CB=${S1V#v9:}
@@ -1974,6 +2127,26 @@ if [ "$NG_CHECK" = "1" ]; then
               *:*)  CFAIL=${CB%%:*}; CTS=${CB#*:} ;;
               *)    CFAIL=$CB ;;
             esac ;;
+    esac
+    # F69 (v9.31): THE LOSSY-READ ARM WAS MISSING HERE, SO --check CONTRADICTED
+    # THE ROUND ABOUT EVERY v8 STATE. SECTION 1 has migrated `v8:<FAIL>` since
+    # F7 (its arm: v8:*) FAIL_N=${SV#v8:}; LAST_TS=$NOW), but this block only
+    # matched `v9:*` and then let the character-set guard fall back to 0. Measured
+    # (r42 B1, router): a state holding "v8:2" - i.e. an upgrade from a pre-v9
+    # deployment, counting its SECOND consecutive bad round - printed
+    # check_fail_counter=0/2, so the operator reading --check concludes the guard
+    # has no failures against the node, while the very next real round reads 2/2
+    # and switches. That is the F45/F46/F59b diagnostic-lies failure class: the
+    # one probe an operator consults disagrees with the behaviour it describes.
+    # Fix: mirror the round's migration exactly - the counter is CARRIED (that is
+    # the whole point of a lossy read: a v8 state that says 2 means 2 bad rounds)
+    # and the stamp is set to NOW, exactly as SECTION 1 does, so the window logic
+    # in the round and in this probe agree. No other v8 field exists, so cooldown
+    # and budget stay 0 - and they stay 0 in the round too.
+    # CNOW is defined further down (after this block), so the stamp is taken here
+    # directly; the two calls are milliseconds apart, far inside every window.
+    case "$S1V" in
+      v8:*) CFAIL=${S1V#v8:}; CTS=$(date +%s) ;;
     esac
     case "$S3V" in RTS_LOG=*) CRTS=${S3V#RTS_LOG=} ;; esac
     case "$CFAIL" in ''|*[!0-9]*) CFAIL=0 ;; esac
@@ -1991,6 +2164,12 @@ if [ "$NG_CHECK" = "1" ]; then
     nr CTS   10 0
     nr CRACE 10 0
     echo "check_state_file=present"
+  elif [ -e "$STATE" ]; then
+    # F67 (v9.31): FIFO / socket / block or char device. `[ -f ]` is false for all
+    # of them, so the old catch-all `else` printed "absent (first run would
+    # initialise it)" - the same lie as the directory case, one shape over.
+    echo "check_state_file=FAIL [$STATE] is a SPECIAL FILE (fifo/socket/device), not a regular file - not usable as a state store; the round refuses to run cause=STATE_UNUSABLE and does not unlink it."
+    CHK_FAIL=1
   else
     echo "check_state_file=absent (first run would initialise it)"
   fi
@@ -2009,6 +2188,20 @@ if [ "$NG_CHECK" = "1" ]; then
   fi
   CREC=$(printf '%s' "$CRTS" | tr ',' '\n' | awk -v now="$CNOW" -v w="$RACE_BUDGET_WIN" '$1+0>0 && $1+0<=now && now-$1<w' | grep -c .)
   echo "check_budget_used=${CREC:-0}/${RACE_BUDGET_H} in ${RACE_BUDGET_WIN}s"
+  # F70 (v9.31): THE WINDOW EXPIRY RULE WAS MISSING HERE, SO --check REPORTED A
+  # FAILURE COUNT THE ROUND HAD ALREADY DISCARDED.
+  # SECTION 1 ends with: [ "$LAST_TS" -gt 0 ] && [ $((NOW-LAST_TS)) -gt "$WIN_SEC" ]
+  # && FAIL_N=0 - a mild hit older than WIN_SEC is void, because the 2-hit rule
+  # counts hits INSIDE one window. This probe copied the future-stamp rule (F46)
+  # but not this one, so for a state whose LAST_TS is older than WIN_SEC it printed
+  # check_fail_counter=1/2 while the round read fail=0/2. Measured (r70f, router):
+  # state "v9:1:(NOW-1000):0" -> --check 1/2 (both v9.29 and v9.31), round 0/2.
+  # That is exactly the F45/F46/F59b class: the one probe an operator consults
+  # disagrees with the behaviour it describes, and here it disagrees in the
+  # ALARMING direction (the guard looks one hit away from switching a healthy
+  # node). Fix: mirror SECTION 1's rule verbatim, in the same order (future stamp
+  # first, then window) so both paths reach the same answer.
+  [ "$CTS" -gt 0 ] && [ $((CNOW-CTS)) -gt "$WIN_SEC" ] && CFAIL=0
   echo "check_fail_counter=$CFAIL/${FAIL_TRIGGER}"
   # -- static cost model, derived from the knobs in force (F47) --
   # These were the literals 34 / 84 / 480s before v9.21: correct only for the
@@ -2378,6 +2571,62 @@ fi
 # F16: log trim runs inside the critical section (see note above).
 [ -f "$LOG" ] && [ "$(wc -c < "$LOG")" -gt 204800 ] && tail -400 "$LOG" > "$LOG.$$.new" && mv "$LOG.$$.new" "$LOG"
 
+# F66 (v9.31): A DIRECTORY ON THE STATE PATH. save_state ends in
+# `mv "$STATE.tmp" "$STATE"`, and busybox `mv file dir` MOVES the file inside the
+# directory with rc=0 - so the write looks successful while the state file never
+# appears. SECTION 1 then sees no state, every round restarts from zero, and the
+# 2-hit switch counter, the race cooldown/budget and the EMA baseline are all
+# lost silently while the round reports OK. Same silent-permanent shape as
+# F58/F62/F63/F64; --check now reports it too (see the F66 arm there).
+# Policy, mirroring ng_drop_lock: an EMPTY directory holds nothing, so rmdir is
+# structurally safe and the round re-initialises the state exactly like a first
+# run. A NON-EMPTY directory is somebody's data - refuse to touch it and refuse
+# to run blind: a round that cannot persist its counters is not a healthy round.
+# F67 (v9.31): the SAME `mv STATE.tmp STATE` replaces every OTHER node type as
+# well, because mv replaces the directory entry. Measured (r40d, all shapes, real
+# round, fake API): symlink->file, dangling symlink, symlink->FIFO, FIFO, socket
+# and symlink->/dev/null were ALL replaced by a regular file with ZERO log lines
+# and rc=0. A working tmpfs symlink was therefore silently converted into a state
+# file on flash, and a FIFO with a live reader (r40b) orphaned that reader for good.
+# The dispatch below makes the shape explicit instead of letting `mv` decide:
+#   symlink resolvable -> FOLLOW it: ST_WRITE becomes the resolved target, so the
+#                         link survives and keeps pointing at the live state; the
+#                         temp goes next to the target, so the rename stays atomic
+#   symlink dangling   -> `rm -f` removes ONLY the link (measured r40e: the target
+#                         is untouched), state re-initialised like a first run
+#   symlink unresolvable (missing directory in the chain, or a link loop) ->
+#                         cannot be written anywhere sane: skip, do not unlink
+#   fifo/socket/device -> skip, do not unlink
+#   empty dir          -> rmdir (F66)    non-empty dir -> skip (F66)
+# The order matters: [ -L ] MUST come first, because [ -d ] and [ -e ] follow
+# symlinks and would otherwise route a link-to-directory into the F66 arm.
+if [ -L "$STATE" ]; then
+  ST_T=$(readlink -f "$STATE" 2>/dev/null)
+  if [ -z "$ST_T" ]; then
+    log "ERR state path [$STATE] is a SYMLINK that cannot be resolved (missing directory in its chain, or a link loop) - refusing to run blind cause=STATE_UNUSABLE"
+    exit 0
+  elif [ -d "$ST_T" ]; then
+    log "ERR state path [$STATE] is a symlink to a DIRECTORY [$ST_T] - save_state would move state.tmp inside it; refusing to run blind cause=STATE_UNUSABLE"
+    exit 0
+  elif [ -p "$ST_T" ] || [ -S "$ST_T" ] || [ -b "$ST_T" ] || [ -c "$ST_T" ]; then
+    log "ERR state path [$STATE] is a symlink to a SPECIAL FILE [$ST_T] (fifo/socket/device) - not a state store; refusing to run blind cause=STATE_UNUSABLE"
+    exit 0
+  elif [ -f "$ST_T" ]; then
+    ST_WRITE="$ST_T"
+  else
+    rm -f "$STATE" 2>/dev/null && log "WARN state path [$STATE] was a DANGLING symlink, link removed (target untouched) and state re-initialised cause=STATE_DANGLING"
+  fi
+elif [ -d "$STATE" ]; then
+  if [ -n "$(ls -A "$STATE" 2>/dev/null)" ]; then
+    log "ERR state path [$STATE] is a NON-EMPTY directory - save_state would move state.tmp inside it and no counter, cooldown or baseline could survive; refusing to run blind cause=STATE_UNUSABLE"
+    exit 0
+  fi
+  rmdir "$STATE" 2>/dev/null && log "WARN state path [$STATE] was an EMPTY directory, reclaimed (rmdir) and re-initialised cause=STATE_RECLAIMED"
+elif [ -e "$STATE" ] && [ ! -f "$STATE" ]; then
+  log "ERR state path [$STATE] is a SPECIAL FILE (fifo/socket/device) - not a state store this script can write without destroying the node; refusing to run blind cause=STATE_UNUSABLE"
+  exit 0
+fi
+
 # ============================================================
 # SECTION 1: state (v9:FAIL:TS:RTS + LEDGER line)
 # ============================================================
@@ -2508,7 +2757,7 @@ save_state(){
   _f48l=$(printf '%s' "$LEDGER" | tr -d '\001-\037\177')
   _f48r=$(printf '%s' "$RTS_LOG" | tr -d '\001-\037\177')
   _f48p=$(printf '%s' "$PREV_BPS" | tr -d '\001-\037\177')
-  printf '%s\n%s\n%s\n%s\n' "v9:$1:$2:$RACE_TS" "LEDGER=$_f48l" "RTS_LOG=$_f48r" "PREV_BPS=$_f48p" > "$STATE.tmp" && mv "$STATE.tmp" "$STATE"
+  printf '%s\n%s\n%s\n%s\n' "v9:$1:$2:$RACE_TS" "LEDGER=$_f48l" "RTS_LOG=$_f48r" "PREV_BPS=$_f48p" > "$ST_WRITE.tmp" && mv "$ST_WRITE.tmp" "$ST_WRITE"
 }
 
 # F35 (v9.16): the F34 unstick streak is stored as "N:TS" in tmpfs, so a round

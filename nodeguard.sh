@@ -1,5 +1,46 @@
 #!/bin/sh
 # ============================================================
+# nodeguard.sh v9.33 - --check printed a lock threshold the reclaim never used:
+#                       busybox `find -mmin +N` acts at (N+1)*60s, so the
+#                       advertised 480s was really 540s
+# v9.33 changes (ONE defect, wording only - no control flow, no behaviour):
+#  F69 THE PRINTED LOCK THRESHOLD DISAGREED WITH THE THRESHOLD IN FORCE.
+#      --check printed:
+#        check_lock_threshold=480s (8min) margin_vs_ceiling=396s
+#      but the reclaim is `find "$LOCK_DIR" -mmin +"$NG_LOCK_MIN"`, and busybox
+#      `-mmin +N` first matches at age >= (N+1)*60s. NG_LOCK_MIN=8 therefore
+#      reclaims a stale path at 540s, not at 480s. Measured 2026-11-30
+#      (lockthr.sh, on the router, NG_LOCK_MIN=8):
+#        age 470s / 479s / 480s / 481s / 500s / 539s -> find does NOT match
+#        age 540s / 541s / 600s                      -> find DOES match
+#      Same measured boundary that F68 (v9.32) corrected in the SKIP wording.
+#      There the false clause was in a log line; here it is the number an
+#      operator compares against the round ceiling, and it was never corrected.
+#      Direction of the error: the reclaim is LATER than advertised, so a live
+#      round is SAFER than the report promises - no round can be reclaimed
+#      early. It is a false diagnostic, not a false reclaim. That is why the
+#      fix is wording and not a threshold change: shrinking the -mmin operand
+#      to make "480s" literally true would move the reclaim 60s EARLIER and
+#      weaken the single-instance lock for no benefit.
+#      Fix: keep the historical operand (480s / 8min) so every document and
+#      every existing test substring still matches, and append the effective
+#      value together with its reason. Output shape:
+#        check_lock_threshold=480s (8min) margin_vs_ceiling=396s
+#        effective_reclaim=540s (busybox -mmin +N first matches at (N+1)*60s,
+#        measured)
+#      Default conf -> effective_reclaim=540s. Raised knobs -> NG_LOCK_MIN=57
+#      -> effective_reclaim=3480s. Formula: (NG_LOCK_MIN+1)*60.
+#      Unchanged: the mkdir lock, the find condition, ng_drop_lock(), every
+#      exit path, and NG_LOCK_S / NG_LOCK_MIN themselves. The only executable
+#      line touched is the one echo at check_lock_threshold; everything else in
+#      this change is comment text.
+#      Test safety (verified against the suites before the edit): the three
+#      assertions that read this line (dyn.sh D59 at L906 / L913 / L921) use
+#      `grep -qF` substring matching, and dyn.sh L1120 extracts the leading
+#      number with `sed -n 's/^check_lock_threshold=\([0-9]*\)s.*/\1/p'` - all
+#      four still match a pure append. D62 asserts lock hold/reclaim through
+#      the lock directory and never parses this text.
+# ============================================================
 # nodeguard.sh v9.32 - the main lock still claimed a reclaim age that busybox
 #                       `find -mmin` does not honour, so the "younger than
 #                       8min" text was false in a measured window
@@ -479,6 +520,11 @@
 #          enough" is unrelated to the round that will actually run. --check
 #          exists to answer exactly that question.
 #      (b) The stale-lock reclaim is `find "$LOCK_DIR" -mmin +8`, a hard 480s.
+#          [F69 (v9.33): the OPERAND is 8 minutes, but busybox `-mmin +8` first
+#           matches at 540s, so the reclaim described here was really 540s. The
+#           argument of this section is unaffected - 540s is even more generous
+#           than 480s - but the number is corrected here so the document and the
+#           behaviour agree. Measured: see the v9.33 header block.]
 #          With the defaults the true ceiling is 84s, so 480s is generous. With
 #          a tuned conf the ceiling reaches 189s (measured) and beyond; the
 #          margin collapses and then inverts. psteal.sh shows the consequence
@@ -983,6 +1029,10 @@
 #         unreadable readbacks -> no skip). It lowers real rounds only.
 #       worst hourly occupation 2 x 281s = 16%
 #       8min lock threshold margin 480 - 281 = 199s
+#         [F69 (v9.33): 480s is the -mmin OPERAND; busybox `-mmin +8` first
+#          matches at 540s, so the margin in force is 540 - 281 = 259s. The
+#          v9.9 figure is left as written (it is a historical derivation) and the
+#          measured value is recorded beside it.]
 #     Corrected in place below; old numbers are quoted AS HISTORY only
 #     where a note explains they were superseded.
 # (v9.8 changelog follows)
@@ -1320,7 +1370,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.32
+NG_VERSION=v9.33
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -2026,8 +2076,9 @@ speed_med(){
 # the report described a round that is not the one that runs (measured 106s and
 # 189s of real wall clock against a reported 84s, see the F47 header block).
 # The same constants also drive the stale-lock reclaim, which is the dangerous
-# half: once the true ceiling passes the 480s threshold the next cron tick can
-# reclaim a live lock and two rounds run at once.
+# half: once the true ceiling passes the reclaim threshold (the -mmin operand,
+# >= 8 minutes, i.e. >= 480s as an operand and >= 540s as measured behaviour -
+# F69) the next cron tick can reclaim a live lock and two rounds run at once.
 #
 # Formula, taken from 35_yanzheng/cost_v910.py (the authority for 84/34) and
 # generalised over the knobs. NORMALISED AGAINST THE DEFAULTS:
@@ -2243,7 +2294,23 @@ if [ "$NG_CHECK" = "1" ]; then
   # is normalised against the defaults, so the default output is unchanged.
   echo "check_ceiling_healthy_s=$NG_HEALTHY"
   echo "check_ceiling_racing_s=$NG_RACING (derived from SPEED_MAX=$SPEED_MAX SPEED_TRIES=$SPEED_TRIES TRY204=$TRY204 CAND_204_TMO=$CAND_204_TMO TOP_PICK=$TOP_PICK; default conf -> 84)"
-  echo "check_lock_threshold=${NG_LOCK_S}s (${NG_LOCK_MIN}min) margin_vs_ceiling=$((NG_LOCK_S-NG_RACING))s"
+  # F69 (v9.33): the number on the line below is the OPERAND, not the
+  # behaviour. The reclaim is `find "$LOCK_DIR" -mmin +"$NG_LOCK_MIN"`, and
+  # busybox `-mmin +N` first matches at age >= (N+1)*60s (measured, lockthr.sh,
+  # NG_LOCK_MIN=8: 470s / 479s / 480s / 481s / 500s / 539s do NOT match,
+  # 540s / 541s / 600s match). The effective reclaim age is therefore
+  # (NG_LOCK_MIN+1)*60s = 540s by default, while the operand reads 480s - an
+  # operator comparing the threshold with check_ceiling_racing_s was comparing
+  # against a number 60s shorter than the one in force.
+  # Disclosed by APPENDING to the same line on purpose: the historical text
+  # "check_lock_threshold=480s (8min) margin_vs_ceiling=396s" is asserted
+  # verbatim (grep -qF) by dyn.sh D59 and its leading number is extracted by
+  # dyn.sh L1120, so an append keeps every existing assertion true, and no new
+  # output LINE is introduced (nothing in the suites counts --check lines).
+  # The operand and NG_LOCK_MIN themselves are NOT changed: shrinking it to
+  # make "480s" literally true would move the reclaim 60s earlier and weaken
+  # the single-instance lock for no benefit.
+  echo "check_lock_threshold=${NG_LOCK_S}s (${NG_LOCK_MIN}min) margin_vs_ceiling=$((NG_LOCK_S-NG_RACING))s effective_reclaim=$(( (NG_LOCK_MIN + 1) * 60 ))s (busybox 'find -mmin +N' first matches at (N+1)*60s, measured - the reclaim is LATER than the operand, never earlier)"
   # -- optional deep probe: ONE raw group-delay call --
   if [ "${NG_CHECK_DEEP:-0}" = "1" ]; then
     CDJ=$(curl -s -m 30 -H "$AH" "$API/group/$(enc "$SEL")/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000" 2>/dev/null)
@@ -2395,6 +2462,13 @@ fi
 # and capped at 1440. Shipped defaults: 84*3=252 < 480 -> 480s -> 8 min, i.e.
 # the old behaviour, bit for bit. A tuned conf that lengthens the round raises
 # the threshold with it, which is what keeps a live round from being reclaimed.
+# F69 (v9.33): the numbers above are the OPERAND of `find -mmin +N`. busybox
+# makes that operand mean "(N+1) whole minutes old", so the reclaim actually
+# happens at (NG_LOCK_MIN+1)*60s - 540s for the shipped default, not 480s. The
+# direction is the safe one (later, never earlier), and the operand is
+# deliberately NOT changed: it is the derived threshold that keeps a live round
+# safe, and re-tuning it to satisfy a 480s reading would shorten the window.
+# --check now prints the effective value next to the operand.
 # Measured harm it prevents (psteal.sh, real script): a long round with maximal
 # knobs had its lock directory back-dated by 9 minutes, the next round reclaimed
 # it as "stale" and BOTH rounds ran - two RUN banners, two RACE start lines, two

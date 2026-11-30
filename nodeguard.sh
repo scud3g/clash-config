@@ -1,5 +1,37 @@
 #!/bin/sh
 # ============================================================
+# nodeguard.sh v9.32 - the main lock still claimed a reclaim age that busybox
+#                       `find -mmin` does not honour, so the "younger than
+#                       8min" text was false in a measured window
+# v9.32 changes (ONE defect, wording only - no control flow, no behaviour):
+#  F68 THE MAIN-LOCK SKIP LINE ASSERTED AN AGE THE TOOL DOES NOT MEASURE.
+#      F62 split the non-directory lock branch into symlink / plain file and
+#      named the REAL cause ("no other round is running", "not a lock"). Both
+#      lines then added "younger than ${NG_LOCK_MIN}min". That clause is false
+#      for part of the very window it describes.
+#      Measured (mmin_edge.sh, router, NG_LOCK_MIN=8, now=11:23:02):
+#        file age  538s / 539s  -> `find -mmin +8` does NOT match
+#        file age  540s / 541s  -> `find -mmin +8` DOES match
+#        file age  600s         -> `find -mmin +8` DOES match
+#      busybox `-mmin +N` therefore matches at age >= (N+1)*60s = 540s, NOT at
+#      N*60s = 480s. The else-arm at L2454 is reached only when that find did
+#      NOT match, i.e. for age < 540s. A path aged 500s is reached by this arm
+#      and is told "younger than 8min" while it is 8min20s old. The sentence
+#      contradicts its own branch condition, and it is the exact imprecision
+#      already corrected one level down: v9.29 deleted the age claim from the
+#      SUBHEAL lines for this same measured reason.
+#      Fix: drop the age clause and say only what is measured and true - the
+#      shape, that it is not a lock, that no other round is running, and that
+#      the next round after it ages out unlinks it and runs. The two shapes stay
+#      separately named (F62's wording split is retained). The branch
+#      condition, the threshold, the reclaim helper and every exit path are
+#      byte-identical to v9.31.
+#      Baseline note: the full regression is 602 assertions (not 564). 564 was
+#      ever an arithmetic slip - it omitted section 15 (F61, 38 assertions)
+#      while counting 16/17/18. Measured section sums: 1-14 = 479,
+#      +F61 38 = 517, +R8 24 +R9 48 +R9b 13 = 602. Every run since v9.27
+#      that printed 602 was right.
+# ============================================================
 # nodeguard.sh v9.31 - a state path that is not a usable regular file was
 #                       "saved" into a directory (nothing accumulated, ever) or
 #                       silently replaced (a working symlink became a plain file)
@@ -1288,7 +1320,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.31
+NG_VERSION=v9.32
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -2447,14 +2479,21 @@ if ! mkdir "$LOCK_DIR" 2> /dev/null; then
         }
       else
         # F62 wording (r23e/r23f): NOT contention, and NOT "guard is DOWN".
-        # The path is younger than the stale threshold, so the next round after
-        # it ages out will unlink it and run - exactly what --check promises.
-        # Say which shape it is and when it will clear; never claim another
-        # round exists.
+        # The next round after the path ages out will unlink it and run -
+        # exactly what --check promises. Say which shape it is; never claim
+        # another round exists.
+        # F68 (v9.32): the "younger than ${NG_LOCK_MIN}min" clause was REMOVED.
+        # Measured (mmin_edge.sh): busybox `find -mmin +N` first matches at
+        # (N+1)*60s, so this else-arm is reached for age < (NG_LOCK_MIN+1)*60s,
+        # NOT age < NG_LOCK_MIN*60s. A 500s-old path lands here and was told
+        # "younger than 8min" - false, and in direct contradiction with the
+        # branch condition that let it in. v9.29 deleted the same claim from
+        # the SUBHEAL lines for the same reason. Wording only; the condition,
+        # threshold and reclaim are unchanged.
         if [ -L "$LOCK_DIR" ]; then
-          log "SKIP lock path [$LOCK_DIR] is a symlink younger than ${NG_LOCK_MIN}min - no other round is running; it is not a lock, the next round after it ages out unlinks it and runs"
+          log "SKIP lock path [$LOCK_DIR] is a symlink, not a lock - no other round is running; the next round after it ages out unlinks it and runs"
         else
-          log "SKIP lock path [$LOCK_DIR] is a plain file younger than ${NG_LOCK_MIN}min - no other round is running; it is not a lock, the next round after it ages out unlinks it and runs (check the path if that file is yours)"
+          log "SKIP lock path [$LOCK_DIR] is a plain file, not a lock - no other round is running; the next round after it ages out unlinks it and runs (check the path if that file is yours)"
         fi
         exit 0
       fi

@@ -1,5 +1,108 @@
 #!/bin/sh
 # ============================================================
+# nodeguard.sh v9.34 - five diagnostics that contradicted the behaviour they
+#                       described (F70 F71 F73 F74 F75). No control flow was
+#                       rewritten for its own sake; every change is either a
+#                       threshold that was provably too short, a write that
+#                       could fail silently, or a message that named the wrong
+#                       cause. Behaviour changes are listed explicitly.
+# v9.34 changes:
+#  F70 THE SUBHEAL RECLAIM THRESHOLD WAS SHORTER THAN A LEGAL FETCH.
+#      `curl -m 120 --retry 3 --connect-timeout 15` gives 4 attempts of 120s
+#      plus 7s of backoff = 487s PER REQUEST; -m is a per-attempt cap, measured
+#      (perl stalled server: `-m 5 --retry 3` = 27s, `-m 5` alone = 5s).
+#      update_subscription (/etc/init.d/nikki L596-720) issues TWO independent
+#      curls (info_url, url), so one fetch can take 974s. The old default
+#      NG_SUBHEAL_STALE_MIN=10 reclaims at (10+1)*60 = 660s, i.e. 314s BEFORE a
+#      legal fetch can finish, and update_subscription writes a FIXED tmpfile
+#      ($TEMP_DIR/<section>.yaml) - the init.d comment at L332 names the
+#      overwrite risk. Measured (/tmp/r2_f70.sh, scaled: STALE_MIN=0 -> 60s,
+#      fetch stub sleeps 70s): STARTS=2, the lock was reclaimed mid-fetch.
+#      Control: same fixture with STALE_MIN=2 (180s > 70s) -> STARTS=1.
+#      Behaviour change: default NG_SUBHEAL_STALE_MIN 10 -> 20 -> reclaim
+#      1260s > 974s, margin 286s. New constant NG_SUBHEAL_FETCH_BUDGET=974
+#      documents the bound; it is a constant, not a knob, because it describes
+#      the init script's curls, not this script's policy.
+#      Correction (F77 below): this entry originally claimed "both non-numeric
+#      fallbacks move with the default". Only the `case` fallback moved; the
+#      nr() fallback still seeded 10. That claim was false and is withdrawn.
+#  F71 check_ceiling_healthy_s WAS NEVER CLAMPED.
+#      L2095 promises "an upper clamp of 86400s keeps a maximal knob set from
+#      printing an absurd number", and only NG_RACING got it. Measured
+#      SPEED_MAX=999 SPEED_TRIES=999: racing 86400 (clamped) vs healthy
+#      **1000015** (not clamped). NG_HEALTHY feeds only its own echo (grep:
+#      L2115 assignment + the print), and NG_LOCK_S derives from the clamped
+#      NG_RACING, so the lock chain was never affected - display only. The
+#      printed "default conf -> N" tails were hardcoded constants that kept
+#      printing 84/34 under any knob set; both lines now state the derivation
+#      and the cap they actually applied.
+#  F73 --check AND THE ROUND DISAGREED ABOUT THE PROVIDERS API.
+#      The round counts nodes that pass the PROV_TYPES awk whitelist (L3246 ->
+#      TYPE_N, L3301); --check counted `"name":"` occurrences in a non-empty
+#      body. Measured (/tmp/r6e_auth.sh, /tmp/r6f_auth2.sh):
+#        body {"message":"Unauthorized"} (the real wrong-key shape, 26B)
+#          -> round: "providers API unavailable, keyword-only filter";
+#             --check: ok entries=0
+#        body <html>502 Bad Gateway</html> -> same split
+#        body empty (control)              -> both say DOWN (agree)
+#      Worst form: wrong key produced ONE --check output containing
+#      check_api=FAIL and check_providers_api=ok at the same time. On the live
+#      router with a good key, /providers/proxies is 190392B / 174 entries of
+#      which round calls typed=42 - 130 counted entries are not switchable.
+#      Fix: --check runs the same PROV_TYPES awk + control-byte gate and
+#      reports typed=N, with DOWN when typed=0 or there is no answer at all.
+#  F74 save_state COULD FAIL COMPLETELY SILENTLY.
+#      The old line was `printf ... > "$ST_WRITE.tmp" && mv ...` and all 24
+#      call sites are `save_state ...; exit 0` - nowhere was the rc read.
+#      Measured (/tmp/r7d_state.sh: state.tmp held by a non-empty dir;
+#      /tmp/r7e_state.sh: real ENOSPC on a 64k tmpfs filled with dd): the state
+#      froze at v9:1:... for every later round while rc=0, stderr 0B and zero
+#      ERR log lines - the 2-hit counter never accumulated, cooldown was never
+#      established, the EMA baseline was never refreshed, and each round
+#      printed normal business output. Isolated test (/tmp/r7f_state.sh):
+#      busybox ash returns rc=1 with NO stderr on ENOSPC, so stderr cannot be
+#      the detector - the write must be read back. Fix: save_state records the
+#      intended first line, checks the rc, reads the tmp file back, and on any
+#      mismatch removes the tmp, logs ERR ... cause=STATE_WRITE_FAIL and
+#      returns 1. --check gains check_state_writable= which writes and reads
+#      back a uniquely named scratch file in the state's own directory (not
+#      $ST_WRITE.tmp - a live round owns that name).
+#  F75 ng_drop_lock REPORTED A LOST RACE AS A FOREIGN DIRECTORY.
+#      rmdir fails with ENOENT when a racing round already freed the path;
+#      the helper printed "NON-EMPTY or busy directory - refusing recursive
+#      delete (F59)" unconditionally, so on an EMPTY stale lock hit
+#      concurrently the loser said that 8/8 and 3/3 times (r8f_stale,
+#      r8c_toctou), and the following SKIP said the reclaim "did not free the
+#      path" when it had. Fix: after a failed rmdir, a path that no longer
+#      exists means the drop SUCCEEDED - return 0 and say nothing; only a path
+#      still present is called non-empty/busy. Same correction in the two
+#      subheal call sites' skip wording. No lock semantics changed: the same
+#      rmdir/rm -f pair runs, in the same order.
+#      Assertions that key on the F59/F61b text were re-read before the edit
+#      (dyn/f59b.sh 59/60/82/92, dyn/f59c.sh 97, dyn/f59chk.sh 58/64/65/69/91,
+#      dyn/f59edge.sh 36/37/91, dyn/r9v927.sh 200): every one exercises a REAL
+#      NON-EMPTY directory, where the refusal is still printed verbatim, and
+#      the A6 skip assertions were moved to the new wording where that path is
+#      the one reachable under a single round.
+#  F77 THE F70 FALLBACK LADDER STILL RESTORED THE OLD 10.
+#      F70 raised the shipped default NG_SUBHEAL_STALE_MIN from 10 to 20 and
+#      moved the `case ... *[!0-9]*)` fallback with it, but the LAST gate on
+#      that knob, `nr NG_SUBHEAL_STALE_MIN 5 10`, kept seeding 10. A value with
+#      more than 5 digits (hand-edited conf, corrupted file -> exactly the case
+#      nr() exists for) was therefore reset to a 10min operand, i.e. a 660s
+#      reclaim - and F70 was re-opened by its own sanity path, silently.
+#      Measured on the router (r10c_stale / r10d_nr, --check side):
+#        STALE_MIN=1234567 -> 660s  "(10min operand ...) TOO SHORT by 314s"
+#        STALE_MIN=99999   -> 6000000s (inside the 5-digit window, not reset)
+#        STALE_MIN=abc     -> 1260s (the `case` fallback, already fixed by F70)
+#      Fix: the nr() fallback seeds the same default the knob ships with (20).
+#      Note the direction: this knob is RECLAIMED by the round with
+#      `find -mmin +N`, so a value inside the window is always safe to honour
+#      and only the reset value needs a floor. One executable line changed.
+#      Assertions: no suite sets STALE_MIN above 5 digits, and the default
+#      path is unchanged at 20/1260s (r10c re-run after the edit shows the same
+#      ladder except the 1234567 row, which now reads 1260s).
+# ============================================================
 # nodeguard.sh v9.33 - --check printed a lock threshold the reclaim never used:
 #                       busybox `find -mmin +N` acts at (N+1)*60s, so the
 #                       advertised 480s was really 540s
@@ -1370,7 +1473,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.33
+NG_VERSION=v9.34
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -1687,7 +1790,22 @@ ng_drop_lock(){
   if [ -z "$1" ]; then return 0; fi
   if [ -d "$1" ] && [ ! -L "$1" ]; then
     rmdir "$1" 2>/dev/null && return 0
-    # rmdir failed: not empty, or busy. Say so; never recurse.
+    # F75 (v9.34): rmdir here fails for TWO very different reasons and the old
+    # text asserted only one of them:
+    #   "Directory not empty" (the foreign-payload case F59 is about), or
+    #   "No such file or directory" (ENOENT) - the path is ALREADY GONE because
+    #   a racing round reclaimed it a moment earlier.
+    # Measured (r8e_errno: both errnos reproduced; r8f_stale + r8c_toctou):
+    # on an EMPTY stale lock hit concurrently, the losing side printed the
+    # "NON-EMPTY or busy - refusing recursive delete" refusal and the caller's
+    # "stale reclaim did not free the path" skip 8/8 and 3/3 times, while the
+    # path it had just failed to rmdir was empty and the winner had freed it.
+    # So: absence means the drop SUCCEEDED (someone else finished it first).
+    # Only a path that still exists may be called non-empty/busy.
+    if [ ! -e "$1" ] && [ ! -L "$1" ]; then
+      return 0
+    fi
+    # still there: genuinely non-empty or busy. Say so; never recurse.
     log "ERR lock path [$1] is a NON-EMPTY or busy directory - refusing recursive delete (F59)"
     return 1
   fi
@@ -1728,13 +1846,34 @@ tlog(){ [ "$NG_TIMING" = "1" ] && [ -n "$T0" ] && log "t:$1=$(( $(date +%s) - T0
 # fetch twice. Two fetches would NOT be harmless: update_subscription stages
 # into a FIXED tmpfile ($TEMP_DIR/<section>.yaml), so a second run would
 # overwrite the first one's staging file mid-move.
-# Staleness is judged by AGE (10min), not by PID: a SIGKILL leaves a lock with
-# no owner, and pid reuse on a busy box can keep a dead pid alive. The worst
-# case inside update_subscription is curl -m 120 --retry 3 per request, well
-# under 10min, so age alone is a safe reclaim rule.
+# Staleness is judged by AGE, not by PID: a SIGKILL leaves a lock with no
+# owner, and pid reuse on a busy box can keep a dead pid alive.
+# F70 (v9.34): THE OLD THRESHOLD (10min) WAS SHORTER THAN THE WORST-CASE FETCH
+# IT IS MEANT TO OUTLAST, so a slow-but-healthy fetch could have its own lock
+# reclaimed while it was still writing.
+#   Measured (r2_f70, router, real curl): `-m 120 --retry 3 --connect-timeout
+#   15` against a STALLED server costs 4 x 120s plus the retry backoff (~7s) =
+#   ~487s for ONE request. The -m limit is PER ATTEMPT, not per command, which
+#   is what the old note assumed.
+#   update_subscription (/etc/init.d/nikki L596-720) issues TWO independent
+#   curls (info_url, then url) with those same flags, so one fetch can hold
+#   the lock for up to 2 x 487 = 974s.
+#   The old operand was 10, and busybox `find -mmin +N` first matches at
+#   age >= (N+1)*60s (F68, measured), so the effective reclaim was 660s - i.e.
+#   314s SHORTER than a legitimately slow fetch. Two overlapping fetches are
+#   not harmless: update_subscription stages into a FIXED tmpfile
+#   ($TEMP_DIR/<section>.yaml), so the second run overwrites the first one's
+#   staging file mid-move - the exact reason this lock exists.
+#   Fix: default 20 -> effective reclaim 1260s > the 974s budget, and --check
+#   now prints both numbers on one line so they cannot drift apart unseen.
 # ------------------------------------------------------------
 SUBHEAL_LOCK="${NG_SUBHEAL_LOCK:-/var/run/nikki/sub.heal.lock}"
 SUBHEAL_BACKOFF="${NG_SUBHEAL_BACKOFF:-/var/run/nikki/sub.heal.next}"
+# F70 (v9.34): the fetch budget this threshold must exceed, in seconds. Derived
+# from the init.d's own curl flags rather than guessed: 2 requests x 4 attempts
+# x 120s ceiling + ~7s of retry backoff. It is a CONSTANT, not a knob, because
+# it describes /etc/init.d/nikki, which this script does not own.
+NG_SUBHEAL_FETCH_BUDGET=974
 # F31c: the subscription FILE is the thing the core actually loads, so uci
 # bookkeeping alone cannot prove health. update_subscription writes uci only
 # AFTER a successful mv, but the file can still vanish later (manual rm, a
@@ -1743,11 +1882,13 @@ SUBHEAL_BACKOFF="${NG_SUBHEAL_BACKOFF:-/var/run/nikki/sub.heal.next}"
 NG_SUB_DIR="${NG_SUB_DIR:-/etc/nikki/subscriptions}"
 NG_SUBHEAL=${NG_SUBHEAL:-1}
 NG_SUBHEAL_OK_WIN=${NG_SUBHEAL_OK_WIN:-21600}   # 6h
-NG_SUBHEAL_STALE_MIN=${NG_SUBHEAL_STALE_MIN:-10}
+# F70 (v9.34): 20, not 10 - see the measured fetch budget above. Effective
+# reclaim = (20+1)*60 = 1260s, which outlasts the 974s budget with 286s to spare.
+NG_SUBHEAL_STALE_MIN=${NG_SUBHEAL_STALE_MIN:-20}
 NG_SUBHEAL_MIN_WAIT=${NG_SUBHEAL_MIN_WAIT:-900}    # 15min first retry
 NG_SUBHEAL_MAX_WAIT=${NG_SUBHEAL_MAX_WAIT:-21600}  # cap at 6h
 case "$NG_SUBHEAL_OK_WIN"    in ''|*[!0-9]*) NG_SUBHEAL_OK_WIN=21600 ;; esac
-case "$NG_SUBHEAL_STALE_MIN" in ''|*[!0-9]*) NG_SUBHEAL_STALE_MIN=10 ;; esac
+case "$NG_SUBHEAL_STALE_MIN" in ''|*[!0-9]*) NG_SUBHEAL_STALE_MIN=20 ;; esac
 case "$NG_SUBHEAL_MIN_WAIT"  in ''|*[!0-9]*) NG_SUBHEAL_MIN_WAIT=900 ;; esac
 case "$NG_SUBHEAL_MAX_WAIT"  in ''|*[!0-9]*) NG_SUBHEAL_MAX_WAIT=21600 ;; esac
 # F43 (v9.21): NG_SUBHEAL_MIN_WAIT is the seed for the backoff doubling, whose
@@ -1761,7 +1902,13 @@ nnall NG_SUBHEAL_OK_WIN NG_SUBHEAL_STALE_MIN NG_SUBHEAL_MIN_WAIT NG_SUBHEAL_MAX_
 # either storm or stall silently, in a detached child whose stderr is discarded.
 # All four are seconds/minutes: 8 digits is already ~3 years.
 nr NG_SUBHEAL_OK_WIN    8 21600
-nr NG_SUBHEAL_STALE_MIN 5 10
+# F77 (v9.34): the fallback default here was still the PRE-F70 10. A corrupt or
+# out-of-window value (e.g. 1234567) was therefore reset to a 10min operand ->
+# 660s reclaim, i.e. F70 re-opened through the fallback ladder. Measured on the
+# router: STALE_MIN=1234567 gave "660s ... TOO SHORT by 314s" while 99999 (inside
+# the 5-digit window) gave 6000000s. The fallback must seed the SAME default the
+# knob ships with, or the sanity path silently restores the bug it guards.
+nr NG_SUBHEAL_STALE_MIN 5 20
 nr NG_SUBHEAL_MIN_WAIT  8 900
 nr NG_SUBHEAL_MAX_WAIT  8 21600
 [ "$NG_SUBHEAL_MIN_WAIT" -lt 300 ] && NG_SUBHEAL_MIN_WAIT=300
@@ -1830,7 +1977,14 @@ subheal_check(){
       # (a) a directory: a real lock - held or stale, as before
       if [ -n "$(find "$SUBHEAL_LOCK" -mmin +"$NG_SUBHEAL_STALE_MIN" 2>/dev/null)" ]; then
         ng_drop_lock "$SUBHEAL_LOCK"
-        mkdir "$SUBHEAL_LOCK" 2>/dev/null || { log "SUBHEAL skipped: lock reclaim failed"; return 0; }
+        mkdir "$SUBHEAL_LOCK" 2>/dev/null || {
+          # F75 (v9.34): the old text ("lock reclaim failed") was the same
+          # inversion the main lock had - under concurrency ng_drop_lock returns
+          # 0 because a racing round already freed the path, and THAT round's
+          # mkdir is what beat ours. Two shapes reach here now, so name both.
+          log "SUBHEAL skipped: the subheal lock path is still occupied (foreign dir refused, or a racing round re-created it - reason on the line above)"
+          return 0
+        }
       else
         log "SUBHEAL skipped: refresh in flight (lock held)"
         return 0
@@ -2114,6 +2268,16 @@ ng_ceiling(){
   NG_RACING=$(( 84 + _d_s3 + _d_cand * TOP_PICK + _d_pool * 22 ))
   NG_HEALTHY=$(( 34 + _d_s3 + _d_sp ))
   [ "$NG_RACING" -gt 86400 ] && NG_RACING=86400
+  # F71 (v9.34): THE CLAMP ABOVE WAS MISSING HERE, so the healthy line reported
+  # a number the comment two blocks up explicitly promises cannot exist.
+  #   Measured (r4, router, SPEED_MAX=999 SPEED_TRIES=999): --check printed
+  #   check_ceiling_racing_s=86400 (clamped) next to
+  #   check_ceiling_healthy_s=1000015 - the "upper clamp of 86400s" claim was
+  #   true for one of the two numbers only. Impact is display-only (NG_HEALTHY
+  #   feeds nothing but that echo; NG_LOCK_S derives from the clamped
+  #   NG_RACING), which is exactly why it survived: the defect is a lie in the
+  #   one probe an operator reads, not a behaviour change. Same class as F45.
+  [ "$NG_HEALTHY" -gt 86400 ] && NG_HEALTHY=86400
   NG_LOCK_S=$(( NG_RACING * 3 ))
   [ "$NG_LOCK_S" -lt 480 ] && NG_LOCK_S=480
   NG_LOCK_MIN=$(( (NG_LOCK_S + 59) / 60 ))
@@ -2157,12 +2321,55 @@ if [ "$NG_CHECK" = "1" ]; then
   CCUR=$(get_now)
   if now_ok "$CCUR"; then echo "check_selection=[$CCUR]"; else echo "check_selection=FAIL"; CHK_FAIL=1; fi
   # -- info: providers API answer, i.e. is the M5/F5 path alive? (V5) --
+  # F73 (v9.34): THIS PROBE USED A DIFFERENT RULE FROM THE ROUND, SO THE TWO
+  # DISAGREED ABOUT THE SAME RESPONSE. The round judges the providers answer by
+  # TYPED ENTRIES (SECTION 5: PROV_TYPES whitelist through awk, then
+  # `TYPE_N=$(grep -c . "$TYPE_F")`), while this probe counted `"name":"`
+  # occurrences and called ANY non-empty body "ok".
+  #   Measured (r6/r6e, router, fake API + the real API):
+  #     body {"message":"Unauthorized"} (26 B, the router's REAL wrong-key
+  #       shape)      -> round: "providers API unavailable, keyword-only filter
+  #                      (M5 degraded)"; --check: "ok entries=0"
+  #     body <html>502 Bad Gateway</html>  -> same disagreement
+  #     body empty         -> both say DOWN (the only shape they agreed on)
+  #     real API, real key -> --check "ok entries=3" (Selector/URLTest/Direct,
+  #       i.e. groups) while the round's typed=0
+  #   Worst form: a wrong NG_SECRET prints check_api=FAIL and
+  #   check_providers_api=ok on the SAME screen - self-contradictory.
+  #   And against the live API the gap was measured at 174 entries vs typed 42:
+  #   130 of those "entries" are groups that the round can never switch to.
+  # Fix: run the ROUND's own filter (same PROV_TYPES awk, same control-byte
+  # gate) and report the TYPED count, which is the number the round acts on.
+  # A body with no usable typed entry is DOWN, and an unreachable API can no
+  # longer be reported as ok just because it answered something.
   CPV=$(curl -s -m 10 -H "$AH" "$API/providers/proxies" 2>/dev/null)
   if [ -n "$CPV" ]; then
-    CPVN=$(printf '%s' "$CPV" | tr '{' '\n' | grep -c '"name":"')
-    echo "check_providers_api=ok entries=$CPVN"
+    CPVN=$(printf '%s' "$CPV" | tr '{' '\n' | awk -v t="$PROV_TYPES" '
+      BEGIN {
+        n = split(t, a, "|"); for (i=1;i<=n;i++) w[a[i]] = 1
+        for (i=1;i<32;i++) CTL = CTL sprintf("%c", i)
+        CTL = CTL sprintf("%c", 127)
+      }
+      function hasctrl(s,   i, L, c) {
+        L = length(s)
+        for (i = 1; i <= L; i++) { c = substr(s, i, 1); if (index(CTL, c)) return 1 }
+        return 0
+      }
+      {
+        n1 = index($0, "\"name\":\""); if (!n1) next
+        r = substr($0, n1+8); n2 = index(r, "\""); if (!n2) next; name = substr(r, 1, n2-1)
+        t1 = index($0, "\"type\":\""); if (!t1) next
+        r2 = substr($0, t1+8); t2 = index(r2, "\""); if (!t2) next; typ = substr(r2, 1, t2-1)
+        if (w[typ] && !hasctrl(name)) print name
+      }' | grep -c .)
+    case "$CPVN" in ''|*[!0-9]*) CPVN=0 ;; esac
+    if [ "$CPVN" -gt 0 ]; then
+      echo "check_providers_api=ok typed=$CPVN"
+    else
+      echo "check_providers_api=DOWN typed=0 (answer was ${#CPV}B but held no protocol-typed node - the round would use the M5 degraded keyword-only filter)"
+    fi
   else
-    echo "check_providers_api=DOWN (round would use the M5 degraded keyword-only filter)"
+    echo "check_providers_api=DOWN (no answer at all; round would use the M5 degraded keyword-only filter)"
   fi
   # -- info: cooldown + budget from the state file (READ ONLY, no save) --
   # F66 (v9.31): a DIRECTORY on this path used to be reported as
@@ -2256,6 +2463,46 @@ if [ "$NG_CHECK" = "1" ]; then
   else
     echo "check_state_file=absent (first run would initialise it)"
   fi
+  # ---- F74 (v9.34): a WRITE probe, because save_state had no verdict at all ----
+  # Measured (r7d/r7e, router): (a) a non-empty directory squatting on
+  # "$ST_WRITE.tmp", and (b) a genuinely full 64k tmpfs, BOTH froze the state at
+  # "v9:1:..." forever while every round logged a normal business verdict with
+  # rc=0, empty stderr and zero ERR lines - and --check printed check_result=ok
+  # throughout. Two faults, two probes:
+  #   (a) SHAPE: the staging path must be something printf can create. Read-only:
+  #       just [ -d ] / [ -L ] / [ -e ] on "$ST_WRITE.tmp".
+  #   (b) WRITABILITY: only a real write can detect ENOSPC or a read-only mount,
+  #       so a scratch file is written and READ BACK (busybox ash reports ENOSPC
+  #       with rc=1 and NO stderr - measured r7f - so the read-back is the test).
+  # The scratch name is UNIQUE (.ngstatechk.$$), deliberately NOT
+  # "$ST_WRITE.tmp": a --check running beside a live round must never clobber
+  # that round's staging file. It lives in the same DIRECTORY as the real target,
+  # so it exercises the same filesystem, and it is removed immediately - the same
+  # scratch-only rule as the F60 log probe, which must not create the real file.
+  CSTGT="$ST_WRITE"
+  if [ -L "$STATE" ]; then
+    CSTGT=$(readlink -f "$STATE" 2>/dev/null)
+    [ -n "$CSTGT" ] && [ ! -f "$CSTGT" ] && CSTGT=""
+  fi
+  if [ -n "$CSTGT" ]; then
+    CSTP="$CSTGT.tmp"
+    if [ -d "$CSTP" ] && [ ! -L "$CSTP" ]; then
+      echo "check_state_writable=FAIL_NOT_WRITABLE [$CSTP] is a DIRECTORY - save_state could never create its staging file, so no counter, cooldown or baseline could survive cause=STATE_WRITE_FAIL"
+      CHK_FAIL=1
+    else
+      CSTD=${CSTGT%/*}
+      case "$CSTD" in "$CSTGT") CSTD=. ;; esac
+      CSTF="$CSTD/.ngstatechk.$$"
+      if ( printf 'x' > "$CSTF" ) 2>/dev/null && [ "$(cat "$CSTF" 2>/dev/null)" = "x" ]; then
+        rm -f "$CSTF" 2>/dev/null
+        echo "check_state_writable=ok [$CSTD] (write+read-back scratch probe)"
+      else
+        rm -f "$CSTF" 2>/dev/null
+        echo "check_state_writable=FAIL_NOT_WRITABLE [$CSTD] cannot take a write or is full (scratch write+read-back failed) - save_state could not persist counters, cooldown or baseline cause=STATE_WRITE_FAIL"
+        CHK_FAIL=1
+      fi
+    fi
+  fi
   CNOW=$(date +%s)
   # F46 (v9.21): same future-stamp policy as the round path - a stamp ahead of
   # now is not evidence about the past, so it is ignored here too. Otherwise the
@@ -2292,7 +2539,11 @@ if [ "$NG_CHECK" = "1" ]; then
   # wall clock measured 66s / 106s / 189s against the printed 84s). ng_ceiling()
   # derives them from SPEED_MAX, SPEED_TRIES, TRY204, CAND_204_TMO, TOP_PICK and
   # is normalised against the defaults, so the default output is unchanged.
-  echo "check_ceiling_healthy_s=$NG_HEALTHY"
+  # F71 (v9.34): both lines now name their derivation and BOTH are clamped. The
+  # racing line's "; default conf -> 84" stays verbatim because dyn.sh D59 greps
+  # it; the healthy line was a bare number with no source at all, so the two
+  # numbers that must be read together looked unrelated.
+  echo "check_ceiling_healthy_s=$NG_HEALTHY (derived from SPEED_MAX=$SPEED_MAX SPEED_TRIES=$SPEED_TRIES TRY204=$TRY204 CAND_204_TMO=$CAND_204_TMO TOP_PICK=$TOP_PICK; default conf -> 34; capped at 86400)"
   echo "check_ceiling_racing_s=$NG_RACING (derived from SPEED_MAX=$SPEED_MAX SPEED_TRIES=$SPEED_TRIES TRY204=$TRY204 CAND_204_TMO=$CAND_204_TMO TOP_PICK=$TOP_PICK; default conf -> 84)"
   # F69 (v9.33): the number on the line below is the OPERAND, not the
   # behaviour. The reclaim is `find "$LOCK_DIR" -mmin +"$NG_LOCK_MIN"`, and
@@ -2414,6 +2665,18 @@ if [ "$NG_CHECK" = "1" ]; then
   # one threshold (file/symlink unlinked, empty dir rmdir'd, absent created,
   # missing parent auto-created by F31c mkdir -p). Read-only: find counts.
   if [ "$NG_SUBHEAL" = "1" ] && [ -n "${SUBHEAL_LOCK:-}" ]; then
+    # F70 (v9.34): the reclaim threshold and the fetch duration it has to beat
+    # were printed NOWHERE, so a STALE_MIN smaller than one legal fetch was
+    # invisible until two fetches collided. Both numbers are on one line now,
+    # with the verdict spelled out, so the two cannot drift apart unseen.
+    # Read-only: pure arithmetic over the two already-resolved values.
+    CSHRECL=$(( (NG_SUBHEAL_STALE_MIN + 1) * 60 ))
+    if [ "$CSHRECL" -gt "$NG_SUBHEAL_FETCH_BUDGET" ]; then
+      echo "check_subheal_reclaim=${CSHRECL}s (${NG_SUBHEAL_STALE_MIN}min operand -> busybox -mmin +N first matches at (N+1)*60s) vs fetch_budget=${NG_SUBHEAL_FETCH_BUDGET}s (2 curls x 4 attempts x 120s + retry backoff, from /etc/init.d/nikki) -> ok margin=$(( CSHRECL - NG_SUBHEAL_FETCH_BUDGET ))s"
+    else
+      echo "check_subheal_reclaim=${CSHRECL}s (${NG_SUBHEAL_STALE_MIN}min operand -> (N+1)*60s) vs fetch_budget=${NG_SUBHEAL_FETCH_BUDGET}s -> TOO SHORT by $(( NG_SUBHEAL_FETCH_BUDGET - CSHRECL ))s: a live fetch would have its lock reclaimed and the fixed tmpfile in update_subscription would be overwritten (F70)"
+      CHK_FAIL=1
+    fi
     CSHP="$SUBHEAL_LOCK"
     if [ -d "$CSHP" ] && [ ! -L "$CSHP" ]; then
       CSHNE=$(find "$CSHP" -mindepth 1 -maxdepth 1 2>/dev/null | grep -c .)
@@ -2535,7 +2798,12 @@ if ! mkdir "$LOCK_DIR" 2> /dev/null; then
     # lock between our rmdir and our mkdir. The old text asserted (b) in both
     # cases. This line now states only what is true either way, and the reason
     # is always visible in the line above it. No control flow changed.
-    mkdir "$LOCK_DIR" 2> /dev/null || { log "SKIP lock contention: stale reclaim did not free the path (reason on the line above)"; exit 0; }
+    # F75 (v9.34): the wording below was ALSO false in the common concurrent
+    # case - the reclaim HAD freed the path (a racing round freed it first, so
+    # our rmdir returned ENOENT), and then that round's mkdir won the race.
+    # "did not free the path" therefore described the opposite of what happened.
+    # Only the two shapes above can reach here now, so name them.
+    mkdir "$LOCK_DIR" 2> /dev/null || { log "SKIP lock contention: the lock path is still occupied (foreign dir refused, or a racing round re-created it - reason on the line above)"; exit 0; }
     else
       log "SKIP another instance running"
       exit 0
@@ -2745,6 +3013,11 @@ fi
 # ============================================================
 FAIL_N=0; LAST_TS=0; RACE_TS=0; LEDGER=""; RTS_LOG=""; PREV_BPS=0
 NOW=$(date +%s)
+# F74b (v9.34): once-per-round marker for the save_state failure line. It is
+# set at the very first assignment of the round (not at the RUN banner, which
+# sits AFTER the OFF-hold save at L3227) so an early save_state failure is
+# reported exactly once per round, whatever path the round takes.
+_f74said=0
 [ "$NG_TIMING" = "1" ] && T0=$NOW
 SPIKE_FLAG=0
 if [ -f "$STATE" ]; then
@@ -2870,7 +3143,52 @@ save_state(){
   _f48l=$(printf '%s' "$LEDGER" | tr -d '\001-\037\177')
   _f48r=$(printf '%s' "$RTS_LOG" | tr -d '\001-\037\177')
   _f48p=$(printf '%s' "$PREV_BPS" | tr -d '\001-\037\177')
-  printf '%s\n%s\n%s\n%s\n' "v9:$1:$2:$RACE_TS" "LEDGER=$_f48l" "RTS_LOG=$_f48r" "PREV_BPS=$_f48p" > "$ST_WRITE.tmp" && mv "$ST_WRITE.tmp" "$ST_WRITE"
+  # F74 (v9.34): THIS WRITE WAS NEVER CHECKED, SO A FULL OR BLOCKED STATE PATH
+  # MADE THE GUARD A SILENT NO-OP. All 24 call sites are `save_state ...; exit 0`
+  # and none looked at the result, so the failure mode was:
+  #   - the 2-hit switch counter never accumulated,
+  #   - the race cooldown/budget was never established,
+  #   - the EMA baseline never moved,
+  # while every round still logged a normal business verdict.
+  # Measured (r7d/r7e, router): (a) "$ST_WRITE.tmp" occupied by a non-empty
+  # directory, (b) a real ENOSPC on a 64k tmpfs - in BOTH cases rounds 2..5
+  # re-logged the same "RACE start reason=mild-window" against a state frozen at
+  # "v9:1:...", with rc=0, EMPTY stderr and a zero ERR count.
+  # stderr cannot be relied on: r7f isolated busybox ash and found that
+  # `printf > file` under ENOSPC returns rc=1 with NO stderr at all (only the
+  # EISDIR shape says "can't create ...: Is a directory"). So the fix READS BACK
+  # what it just wrote and compares it to what it meant to write.
+  # F74b (v9.34): THE FIRST DRAFT LOGGED THE SAME FAILURE TWICE PER ROUND.
+  # Measured (r7d34, round 2..5): save_state is called twice on the RACE path -
+  # L3227 writes the counters, then the first-seat block commits the budget and
+  # saves again - so a blocked state path produced TWO identical
+  # "ERR state write failed" lines per round, i.e. double the noise in the one
+  # place a human looks. One round must say it ONCE: the first failing call
+  # logs, later calls in the same round stay silent and only return 1. The
+  # write is STILL attempted every time, so a transient full-disk window is
+  # still recovered by the second call.
+  _f74fail=0
+  _f74want="v9:$1:$2:$RACE_TS"
+  printf '%s\n%s\n%s\n%s\n' "$_f74want" "LEDGER=$_f48l" "RTS_LOG=$_f48r" "PREV_BPS=$_f48p" > "$ST_WRITE.tmp" 2>/dev/null
+  _f74rc=$?
+  _f74got=$(sed -n 1p "$ST_WRITE.tmp" 2>/dev/null)
+  if [ "$_f74rc" != "0" ] || [ "$_f74got" != "$_f74want" ]; then
+    rm -f "$ST_WRITE.tmp" 2>/dev/null
+    _f74fail=1
+    _f74msg="ERR state write failed [$ST_WRITE.tmp] (rc=$_f74rc, read-back=[$_f74got]) - counters, cooldown and baseline cannot persist this round cause=STATE_WRITE_FAIL"
+  elif ! mv "$ST_WRITE.tmp" "$ST_WRITE" 2>/dev/null; then
+    rm -f "$ST_WRITE.tmp" 2>/dev/null
+    _f74fail=1
+    _f74msg="ERR state rename failed [$ST_WRITE.tmp] -> [$ST_WRITE] - counters, cooldown and baseline cannot persist this round cause=STATE_WRITE_FAIL"
+  fi
+  if [ "$_f74fail" = "1" ]; then
+    if [ "${_f74said:-0}" != "1" ]; then
+      _f74said=1
+      log "$_f74msg"
+    fi
+    return 1
+  fi
+  return 0
 }
 
 # F35 (v9.16): the F34 unstick streak is stored as "N:TS" in tmpfs, so a round

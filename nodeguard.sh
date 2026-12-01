@@ -1,5 +1,59 @@
 #!/bin/sh
 # ============================================================
+# nodeguard.sh v9.36 - opt-in latency guard (NG_LAT_GUARD). The guard's contract
+#                       was "switch only when the current node is BAD"; latency
+#                       never gated anything (it only ranked candidates inside
+#                       a race). A healthy-but-slow node (e.g. 500ms, all three
+#                       health gates green) therefore never raced, ever. The
+#                       operator asked for latency to join the design as a
+#                       SECOND trigger, opt-in, reusing every existing
+#                       mechanism (race, margin, cooldown, budget, lock). v9.35
+#                       changes retained below.
+# v9.36 changes:
+#  L1 THE LATENCY GUARD (opt-in, default OFF - behaviour is bit-identical to
+#      v9.35 while NG_LAT_GUARD is unset or 0):
+#      Knobs (read from conf like every other NG_* knob):
+#        NG_LAT_GUARD=0      master switch, 0|1 only, anything else -> 0
+#        NG_LAT_MS_MAX=400   current-node delay threshold in ms
+#        NG_LAT_ROUNDS=2     consecutive slow rounds before a race is forced
+#        NG_LAT_COOLDOWN=1800s no latency re-trigger within this window
+#        NG_LAT=/var/run/nodeguard.lat  streak file (STREAK:TS), same
+#                             tmpfs + consume pattern as the SPK file (F35):
+#                             the 4-line state invariant is untouched.
+#      Semantics (all in SECTION 4, only on the healthy branch):
+#        - a delay fetch that fails, or does not contain the current node, or
+#          yields a non-numeric value, is UNKNOWN: the streak is reset and
+#          nothing triggers (an operator must never be able to starve or arm
+#          the trigger through a flaky API);
+#        - CUR delay > NG_LAT_MS_MAX: streak++, logged per round
+#          ("LAT guard: [N] 512ms > 400ms streak 1/2");
+#        - streak >= NG_LAT_ROUNDS: NEED_RACE=1 REASON="lat" - the round falls
+#          through into the EXISTING race path (screen, finalists, margin,
+#          seat, cooldown, budget all unchanged), and a LAT_TS=NOW is recorded
+#          so the next NG_LAT_COOLDOWN seconds suppress further latency
+#          triggers (a race that keeps the node must not re-fire every tick);
+#        - CUR delay <= threshold: streak cleared, logged only when it was
+#          non-zero (no log noise on the common fast-node path);
+#        - a health-triggered race is NOT affected by the latency cooldown and
+#          vice versa: the two triggers are independent, only the shared
+#          race machinery is reused.
+#      Cost accounting (stated up front, measured in design review): one extra
+#      delay GET per guard-on round while slow (~1KB), plus the normal race
+#      budget when a race fires. SECTION 5 re-fetches the delay pool for the
+#      screen; the guard's own fetch is NOT reused by it (the screen fetch
+#      runs in the parallel launch block and threading a variable through it
+#      would complicate the frozen F36a fd handling for a once-per-30min GET).
+#      Health semantics, state format, migration, EXT_CHANGE, save_state: all
+#      byte-identical to v9.35. --check prints the guard's resolved knobs.
+#  F81 (found by the batch-17 probe, T2c): lat_read discarded a streak whose TS
+#      was 0 ("[ $_t -gt 0 ] || _s=0"), but lat_write only stamps TS on the
+#      TRIGGER path - the non-trigger path writes "STREAK:0" by design (TS=0
+#      means "no latency cooldown armed"). The streak therefore reset every
+#      round and NG_LAT_ROUNDS>=2 could never be reached: the guard could log
+#      "streak 1/2" forever without ever firing. Removed the TS=0 discard; the
+#      future-stamp guard (TS > NOW) still drops planted far-future streaks,
+#      and nnall/nr still bound both fields.
+# ============================================================
 # nodeguard.sh v9.35 - three defects found by the twelfth ten-round self-check
 #                       (F78 F79 F80). No control flow was rewritten for its own
 #                       sake; every change is either a guard that was missing, a
@@ -1518,7 +1572,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.35
+NG_VERSION=v9.36
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -1726,6 +1780,26 @@ NG_TRACE_URL="${NG_TRACE_URL:-https://www.cloudflare.com/cdn-cgi/trace}"
 # Diagnostic aid only - nothing gates on it. Gives the first REAL distribution
 # of a race round's cost, which the static ceiling (--check) cannot provide.
 NG_TIMING=${NG_TIMING:-0}
+# L1 (v9.36): opt-in latency guard. OFF by default: while NG_LAT_GUARD is
+# 0 or unset this file is behaviourally bit-identical to v9.35 (the block in
+# SECTION 4 is one `[ "$NG_LAT_GUARD" = "1" ]` test away from never running).
+# When ON, a healthy-but-slow current node races like a bad one would: the
+# delay threshold needs NG_LAT_ROUNDS consecutive slow rounds, and a fired
+# trigger sleeps NG_LAT_COOLDOWN before it can fire again. Streak lives in
+# NG_LAT (STREAK:TS, same tmpfs pattern as the SPK file - the 4-line state
+# invariant stays untouched). See the header block for the full contract.
+NG_LAT_GUARD=${NG_LAT_GUARD:-0}
+NG_LAT_MS_MAX=${NG_LAT_MS_MAX:-400}
+NG_LAT_ROUNDS=${NG_LAT_ROUNDS:-2}
+NG_LAT_COOLDOWN=${NG_LAT_COOLDOWN:-1800}
+NG_LAT=${NG_LAT:-/var/run/nodeguard.lat}
+nr NG_LAT_MS_MAX 4 400
+nr NG_LAT_ROUNDS 2 2
+nr NG_LAT_COOLDOWN 4 1800
+case "$NG_LAT_GUARD" in 0|1) ;; *) NG_LAT_GUARD=0 ;; esac
+[ "$NG_LAT_ROUNDS" -lt 1 ] && NG_LAT_ROUNDS=1
+[ "$NG_LAT_MS_MAX" -lt 1 ] && NG_LAT_MS_MAX=1
+[ "$NG_LAT_COOLDOWN" -lt 0 ] && NG_LAT_COOLDOWN=0
 
 # v9 paths (shadow install overrides STATE/LOG via conf)
 STATE="${NG_STATE:-/root/.nodeguard.state}"
@@ -2770,6 +2844,14 @@ if [ "$NG_CHECK" = "1" ]; then
       fi
     fi
   fi
+  # L1 (v9.36): the latency guard's resolved knobs, so the operator's one
+  # probe can see whether the opt-in second trigger is armed and with what
+  # thresholds. Read-only: prints the values the round will actually use.
+  if [ "$NG_LAT_GUARD" = "1" ]; then
+    echo "check_latency_guard=on max=${NG_LAT_MS_MAX}ms rounds=${NG_LAT_ROUNDS} cooldown=${NG_LAT_COOLDOWN}s streak_file=${NG_LAT}"
+  else
+    echo "check_latency_guard=off (NG_LAT_GUARD unset or 0 - v9.35 behaviour)"
+  fi
   if [ "$CHK_FAIL" = "1" ]; then
     echo "check_result=FAIL"
     exit 1
@@ -3316,6 +3398,34 @@ spk_read(){
   echo "$_n"
 }
 SPK_CARRY=$(spk_read)
+
+# L1 (v9.36): the latency guard's streak file, same tmpfs + consume pattern as
+# SPK (F35): NG_LAT holds "STREAK:TS". Read once at the guard's single use site
+# (SECTION 4's healthy branch); a round that never reaches it leaves the file
+# untouched, so a died round cannot donate a slow count - "consecutive" holds.
+# Guards mirror spk_read: non-numeric / future stamp drop the streak (a planted
+# "5:<far future>" must not arm the trigger). TS=0 is the NORMAL non-trigger
+# state (lat_write stamps TS only on the trigger path, arming the cooldown) -
+# discarding it would reset the streak every round and the trigger could never
+# reach NG_LAT_ROUNDS (found by the v9.36 batch-17 probe, T2c).
+lat_read(){
+  _lf="${NG_LAT:-/var/run/nodeguard.lat}"; _s=0; _t=0
+  [ -f "$_lf" ] && _raw=$(cat "$_lf" 2>/dev/null)
+  case "$_raw" in
+    *:*)
+      _t=${_raw#*:}; _s=${_raw%%:*}
+      case "$_s" in ''|*[!0-9]*) _s=0 ;; esac
+      case "$_t" in ''|*[!0-9]*) _t=0 ;; esac
+      nnall _s _t
+      nr _s 3 0
+      nr _t 10 0
+      [ "$_s" -gt 0 ] && [ "$_t" -gt "$NOW" ] && _s=0
+      ;;
+    *) _s=0 ;;   # absent / legacy / garbage: no streak
+  esac
+  LAT_STREAK=$_s; LAT_TS=$_t
+}
+lat_write(){ printf '%s:%s' "${1:-0}" "${2:-0}" > "${NG_LAT:-/var/run/nodeguard.lat}" 2>/dev/null; }
 spk_write 0
 
 # ============================================================
@@ -3606,7 +3716,49 @@ else
       fi
     fi
   else
-    save_state 0 "$NOW"; exit 0
+    # L1 (v9.36): opt-in latency guard - healthy but slow. OFF (the default)
+    # makes this block one false test away from never running; every line
+    # below reuses machinery that already exists (race, margin, cooldown).
+    if [ "$NG_LAT_GUARD" = "1" ]; then
+      lat_read
+      if [ "$LAT_TS" -gt 0 ] && [ "$LAT_TS" -le "$NOW" ] && [ $((NOW-LAT_TS)) -lt "$NG_LAT_COOLDOWN" ]; then
+        : # latency-trigger cooldown active; health races are unaffected
+      else
+        _lsel=$(enc "$SEL")
+        _lj=$(curl -s -m 15 -H "$AH" "$API/group/$_lsel/delay?url=https%3A%2F%2Fwww.gstatic.com%2Fgenerate_204&timeout=3000" 2>/dev/null)
+        # same quote-aware scan the screen uses (F39 rules), but only the
+        # CURRENT node's entry is extracted - names with commas/colons are
+        # handled by the quoted-name pattern, not by splitting.
+        _clat=$(printf '%s' "$_lj" | awk -v c="$CUR" '
+          { s=$0
+            while (match(s, /[{,][ \t]*"[^"\\]*":[0-9]+/)) {
+              m=substr(s,RSTART,RLENGTH); s=substr(s,RSTART+RLENGTH)
+              sub(/^[{,][ \t]*"/,"",m); p=index(m,"\":")
+              if (p>1) { nm=substr(m,1,p-1); dv=substr(m,p+2)
+                if (nm==c && dv ~ /^[0-9]+$/) { print dv; exit } } } }')
+        case "$_clat" in
+          ''|*[!0-9]*)
+            # UNKNOWN (fetch failed / node absent / non-numeric): a flaky API
+            # must never arm or starve the trigger - reset, stay quiet
+            lat_write 0 0 ;;
+          *)
+            if [ "$_clat" -gt "$NG_LAT_MS_MAX" ]; then
+              LAT_STREAK=$((LAT_STREAK+1))
+              log "LAT guard: [$CUR] ${_clat}ms > ${NG_LAT_MS_MAX}ms streak ${LAT_STREAK}/${NG_LAT_ROUNDS}"
+              if [ "$LAT_STREAK" -ge "$NG_LAT_ROUNDS" ]; then
+                NEED_RACE=1; REASON="lat"
+                lat_write 0 "$NOW"
+              else
+                lat_write "$LAT_STREAK" 0
+              fi
+            else
+              [ "$LAT_STREAK" -gt 0 ] && log "LAT guard: [$CUR] ${_clat}ms ok, streak cleared"
+              lat_write 0 0
+            fi ;;
+        esac
+      fi
+    fi
+    if [ "$NEED_RACE" != "1" ]; then save_state 0 "$NOW"; exit 0; fi
   fi
 fi
 # reaching here: race passed window/cooldown gates.

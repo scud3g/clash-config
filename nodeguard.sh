@@ -14,7 +14,7 @@
 #      v9.35 while NG_LAT_GUARD is unset or 0):
 #      Knobs (read from conf like every other NG_* knob):
 #        NG_LAT_GUARD=0      master switch, 0|1 only, anything else -> 0
-#        NG_LAT_MS_MAX=400   current-node delay threshold in ms
+#        NG_LAT_MS_MAX=300   current-node delay threshold in ms
 #        NG_LAT_ROUNDS=2     consecutive slow rounds before a race is forced
 #        NG_LAT_COOLDOWN=1800s no latency re-trigger within this window
 #        NG_LAT=/var/run/nodeguard.lat  streak file (STREAK:TS), same
@@ -26,7 +26,7 @@
 #          nothing triggers (an operator must never be able to starve or arm
 #          the trigger through a flaky API);
 #        - CUR delay > NG_LAT_MS_MAX: streak++, logged per round
-#          ("LAT guard: [N] 512ms > 400ms streak 1/2");
+#          ("LAT guard: [N] 512ms > 300ms streak 1/2");
 #        - streak >= NG_LAT_ROUNDS: NEED_RACE=1 REASON="lat" - the round falls
 #          through into the EXISTING race path (screen, finalists, margin,
 #          seat, cooldown, budget all unchanged), and a LAT_TS=NOW is recorded
@@ -1789,11 +1789,11 @@ NG_TIMING=${NG_TIMING:-0}
 # NG_LAT (STREAK:TS, same tmpfs pattern as the SPK file - the 4-line state
 # invariant stays untouched). See the header block for the full contract.
 NG_LAT_GUARD=${NG_LAT_GUARD:-0}
-NG_LAT_MS_MAX=${NG_LAT_MS_MAX:-400}
+NG_LAT_MS_MAX=${NG_LAT_MS_MAX:-300}
 NG_LAT_ROUNDS=${NG_LAT_ROUNDS:-2}
 NG_LAT_COOLDOWN=${NG_LAT_COOLDOWN:-1800}
 NG_LAT=${NG_LAT:-/var/run/nodeguard.lat}
-nr NG_LAT_MS_MAX 4 400
+nr NG_LAT_MS_MAX 4 300
 nr NG_LAT_ROUNDS 2 2
 nr NG_LAT_COOLDOWN 4 1800
 case "$NG_LAT_GUARD" in 0|1) ;; *) NG_LAT_GUARD=0 ;; esac

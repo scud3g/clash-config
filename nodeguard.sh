@@ -1,5 +1,41 @@
 #!/bin/sh
 # ============================================================
+# nodeguard.sh v9.35 - three defects found by the twelfth ten-round self-check
+#                       (F78 F79 F80). No control flow was rewritten for its own
+#                       sake; every change is either a guard that was missing, a
+#                       clamp that did not bound what it claimed to bound, or a
+#                       read side that disagreed with the write side. v9.34 changes retained below.
+# v9.35 changes:
+#  F78 nr()'s ceiling clamp could be silently skipped by ash's out-of-range trap.
+#      The length guard uses string length, but the clamp itself is an INTEGER
+#      compare: a 19+ digit value inside a windowed knob passed the length test
+#      and then made the integer compare write "sh: N: out of range" to stderr
+#      and return false, so the clamp did nothing. All 43 call sites pass
+#      maxlen <= 12, so this was unreachable today; the guard is for the day
+#      someone widens a window. A 19+ digit value now falls back to the default
+#      before the integer compare can trip, and stderr stays empty.
+#  F79 ng_ceiling clamped NG_LOCK_MIN to 1440 but never bounded NG_LOCK_S, so
+#      --check printed three numbers that contradicted each other. Measured
+#      (r4, router): SPEED_MAX=1000 with the rest at defaults printed
+#        check_lock_threshold=259200s (1440min) margin_vs_ceiling=172800s
+#        effective_reclaim=86460s
+#      1440min IS 86400s, and the reclaim probe is derived from the unclamped
+#      259200s. NG_LOCK_S is now clamped to 86400 before the MIN is derived
+#      from it, so the three agree. Display-only: the reclaim probe was the
+#      only consumer of the unclamped value. dyn.sh D63's independent model
+#      gained the same clamp so the differential test stays honest.
+#  F80 a state file carrying a trailing CR (CRLF hand edit, cross-machine copy,
+#      an editor that saves CRLF) read back with the CR still in the field,
+#      while the API answered the same name without it. F48 sanitises the WRITE
+#      side of state, but the READ side kept the raw bytes, so the comparison
+#      fired EXT_CHANGE every round and zeroed the spike baseline (F26/F34 dead
+#      forever) while the log claimed an operator action. Measured (r7 F80
+#      fingerprint on the router): LEDGER=N1 CR -> "EXT external change [N1]
+#      -> [N1]" + PREV_BPS 100000 -> 0, where the healthy control wrote 104000.
+#      SECTION 1 now sanitises LEDGER/RTS_LOG with the same parameters as the
+#      write side, and --check mirrors it for consistency. --check never compared
+#      LEDGER itself, so the practical impact there is probe-vs-round agreement.
+# ============================================================
 # nodeguard.sh v9.34 - five diagnostics that contradicted the behaviour they
 #                       described (F70 F71 F73 F74 F75). No control flow was
 #                       rewritten for its own sake; every change is either a
@@ -1464,6 +1500,15 @@ nr(){
     ''|*[!0-9]*) eval "$1=\"\$3\"" 2>/dev/null; return 0 ;;
   esac
   if [ ${#_nv} -gt "${2:-9}" ]; then eval "$1=\"\$3\"" 2>/dev/null; return 0; fi
+  # F78 (v9.35): the ceiling compare below is an INTEGER compare, and ash's
+  # out-of-range trap fires at 2^63. A 19-digit value passes the length guard
+  # above (windowed knobs only) but then makes `[ $_nv -gt $4 ]` write
+  # "sh: N: out of range" to stderr and return false - the clamp silently
+  # does nothing. All 43 call sites pass maxlen <= 12, so this is not
+  # reachable today; the guard is for the day someone widens a window.
+  # A value at or above 19 digits is not a number this shell can compare,
+  # so it falls back to the default before the integer compare can trip.
+  if [ -n "${4:-}" ] && [ ${#_nv} -ge 19 ]; then eval "$1=\"\$3\"" 2>/dev/null; return 0; fi
   if [ -n "${4:-}" ] && [ "$_nv" -gt "$4" ]; then eval "$1=\"\$3\"" 2>/dev/null; return 0; fi
   return 0
 }
@@ -1473,7 +1518,7 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.34
+NG_VERSION=v9.35
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -2279,10 +2324,20 @@ ng_ceiling(){
   #   one probe an operator reads, not a behaviour change. Same class as F45.
   [ "$NG_HEALTHY" -gt 86400 ] && NG_HEALTHY=86400
   NG_LOCK_S=$(( NG_RACING * 3 ))
+  [ "$NG_LOCK_S" -gt 86400 ] && NG_LOCK_S=86400
   [ "$NG_LOCK_S" -lt 480 ] && NG_LOCK_S=480
   NG_LOCK_MIN=$(( (NG_LOCK_S + 59) / 60 ))
   [ "$NG_LOCK_MIN" -lt 8 ]    && NG_LOCK_MIN=8
   [ "$NG_LOCK_MIN" -gt 1440 ] && NG_LOCK_MIN=1440
+  # F79 (v9.35): the MIN clamp at 1440 did not bound NG_LOCK_S. Measured
+  # (r4, router): SPEED_MAX=1000 with the rest at defaults made --check print
+  #   check_lock_threshold=259200s (1440min) margin_vs_ceiling=172800s
+  #   effective_reclaim=86460s
+  # 1440min IS 86400s, so all three numbers contradicted each other and the
+  # reclaim probe (86460s) is derived from the unclamped 259200s. The lock is
+  # now clamped to one day before the MIN is derived from it, so the three
+  # agree and the reclaim probe measures a real ceiling. Display-only
+  # impact: the reclaim probe was the only consumer of the unclamped value.
   return 0
 }
 ng_ceiling
@@ -2439,6 +2494,11 @@ if [ "$NG_CHECK" = "1" ]; then
       v8:*) CFAIL=${S1V#v8:}; CTS=$(date +%s) ;;
     esac
     case "$S3V" in RTS_LOG=*) CRTS=${S3V#RTS_LOG=} ;; esac
+    # F80 (v9.35): mirror the SECTION-1 read-side sanitisation so --check does not
+    # disagree with the round about a CRLF-polluted state. --check never compares
+    # LEDGER itself (it only reports the counters), so the practical impact here
+    # is that the probe stays consistent with what the round will do.
+    CRTS=$(printf '%s' "$CRTS" | tr -d '\001-\037\177')
     case "$CFAIL" in ''|*[!0-9]*) CFAIL=0 ;; esac
     case "$CRACE" in ''|*[!0-9]*) CRACE=0 ;; esac
     case "$CTS"   in ''|*[!0-9]*) CTS=0 ;; esac
@@ -3025,6 +3085,16 @@ if [ -f "$STATE" ]; then
   case "$SL" in LEDGER=*) LEDGER=${SL#LEDGER=} ;; esac
   case "$R3" in RTS_LOG=*) RTS_LOG=${R3#RTS_LOG=} ;; esac
   case "$R4" in PREV_BPS=*) PREV_BPS=${R4#PREV_BPS=} ;; esac
+  # F80 (v9.35): the write side of save_state sanitises LEDGER/RTS_LOG with
+  # `tr -d '\001-\037\177'`, but the read side above kept the raw bytes, so a
+  # state file carrying a trailing CR (Windows hand edit, cross-machine copy,
+  # an editor that saves CRLF) read back as "N1\r" while the API answers "N1".
+  # The comparison then fired EXT_CHANGE every round and zeroed the spike
+  # baseline (F26/F34 dead forever) while the log claimed an operator action.
+  # Sanitise HERE, with the same parameters as the write side, so read and
+  # write agree and the comparison sees the same string both sides see.
+  LEDGER=$(printf '%s' "$LEDGER" | tr -d '\001-\037\177')
+  RTS_LOG=$(printf '%s' "$RTS_LOG" | tr -d '\001-\037\177')
   case "$SV" in
     v9:*)
       BODY=${SV#v9:}

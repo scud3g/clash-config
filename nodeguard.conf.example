@@ -9,3 +9,34 @@ NG_API="http://127.0.0.1:9090"
 
 # 要守护的策略组名（mihomo 面板里复制，含 emoji 也没关系，脚本自动编码）
 NG_GROUP_SEL="🚀 节点选择"
+
+# ---------- 以下为可选旋钮：不写就全部用默认值，默认值即推荐值 ----------
+# 延迟守卫（opt-in，默认关）。开启后"健康但慢"的当前节点也会触发竞速，
+# 连续 NG_LAT_ROUNDS 轮超过 NG_LAT_MS_MAX 才触发，触发后冷却 NG_LAT_COOLDOWN 秒。
+# NG_LAT_GUARD=1
+# NG_LAT_MS_MAX=300
+# NG_LAT_ROUNDS=2
+# NG_LAT_COOLDOWN=1800
+# NG_LAT=/var/run/nodeguard.lat     streak 文件；留空或删除则回落此默认值
+# NG_SPK=/var/run/nodeguard.spk     unstick 连续计数文件；留空或删除则回落此默认值
+# v9.37 起 --check 会为这两个路径做写探针（check_lat_file= / check_spk_file=），
+# 写不进去会直接报 FAIL_NOT_WRITABLE，不再静默失效。
+
+# 触发/竞速门槛（一般不用改）
+# WIN_SEC=900
+# FAIL_TRIGGER=2
+# RACE_CD=900
+# TIE_PCT=20
+# TOP_PICK=2
+
+# 订阅自愈（默认开启）
+# NG_SUBHEAL=1
+# NG_SUBHEAL_OK_WIN=21600
+# NG_SUBHEAL_STALE_MIN=20
+
+# 诊断开关（平时保持 0）
+# NG_DRY_RUN=0
+# NG_TIMING=0
+# NG_EGRESS=0
+# NG_TRACE_URL="https://www.cloudflare.com/cdn-cgi/trace"
+# NG_CHECK_DEEP=0

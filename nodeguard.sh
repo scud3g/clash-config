@@ -1,5 +1,43 @@
 #!/bin/sh
 # ============================================================
+# nodeguard.sh v9.37 - the tenth ten-round review closed four gaps: no --check
+#                       probe for the two streak files (F82), a latency write
+#                       with no read-back (F83), an early EXIT trap that left
+#                       scratch files behind (F84), and a signal mask
+#                       installed too late to protect the restore (F85).
+#                       v9.36 changes retained below.
+# v9.37 changes:
+#  F82 --check HAD NO PROBE FOR NG_LAT / NG_SPK, THE TWO FILES THE GUARD'S
+#      CONTINUITY DEPENDS ON. --check printed the latency knobs (L1, v9.36) but
+#      never asked whether the files those knobs point at can be written. Both
+#      writers end in `2>/dev/null`, so a full tmpfs or a directory squatting
+#      on the path makes every write fail SILENTLY: the streak never persists,
+#      NG_LAT_ROUNDS>=2 can never be reached, and the opt-in guard is dead
+#      while --check prints check_result=ok. Exactly the shape F74 fixed for
+#      state and F60 for the log, so it gets the same probe: a UNIQUE scratch
+#      name in the target's own directory, written, READ BACK and removed at
+#      once - the real streak file is never created (the --check read-only
+#      contract above).
+#  F83 lat_write HAD NO VERDICT. `printf > file 2>/dev/null` cannot tell a full
+#      tmpfs from a good write, so a lost streak was invisible for a round. It
+#      now reads back what it wrote and logs ONE `ERR ... cause=LAT_WRITE_FAIL`
+#      per round on a mismatch - the same F74/F74b pattern save_state uses.
+#  F84 THE EARLY EXIT TRAP LEFT SCRATCH FILES. L3005's EXIT arm (armed before
+#      SECTION 6 replaces the traps) only did `rmdir "$LOCK_DIR"`; the
+#      INT/TERM/HUP arms have swept `/tmp/ng9_*` since F53b. A death in the
+#      flock-open window, or an early S2 exit, therefore left the round's
+#      draft files behind until reboot (tmpfs). ng_rm_tmp is defined far
+#      above that point and is now in the EXIT arm too.
+#  F85 THE SIGNAL MASK WAS INSTALLED TOO LATE TO DO ITS JOB. `trap '' INT TERM
+#      HUP` sat at the END of on_exit - i.e. AFTER the ~13s restore - so a
+#      second TERM inside that window was still taken by the signal arm,
+#      queued behind the running get_now/put_node, and then re-entered on_exit
+#      through the EXIT arm, where `OE_RUN=1` short-circuits to `exit`: the
+#      comment claimed the restore was protected, the code protected only its
+#      tail. Moved to the head of on_exit (right after OE_RUN=1), so a second
+#      signal is IGNORED for the remainder of the trap instead of truncating
+#      the restore.
+# ============================================================
 # nodeguard.sh v9.36 - opt-in latency guard (NG_LAT_GUARD). The guard's contract
 #                       was "switch only when the current node is BAD"; latency
 #                       never gated anything (it only ranked candidates inside
@@ -1572,7 +1610,19 @@ nr(){
 # V6 (v9.9): single version constant - the per-round log prints this.
 # (v9.6 F14 shipped logging "v9.3": a literal at the log site is how
 # that happens. The mihomo version keeps its own name NG_VER.)
-NG_VERSION=v9.36
+# F86 (v9.37): ONE SOURCE OF TRUTH FOR THE VERSION. The header line at the
+# top of this file ("nodeguard.sh vX.Y") is what selfupdate's ver_of() parses
+# out of `head -5`; the `NG_VERSION=v9.36` literal that used to sit here was a
+# SECOND copy of the same fact and could drift from the header - the exact
+# reason v9.9 introduced this constant for the LOG SITES in the first place.
+# It is now parsed from $0, the file actually running, through the IDENTICAL
+# pipeline selfupdate already uses (proven on the router). The leading "v"
+# is restored so `check_script=` and the RUN line keep their old shape. A
+# parse miss does not guess a version: it prints v0-unparsed, so the drift is
+# LOUD in the log. selfupdate is unaffected either way - ver_of() reads the
+# file's own header, never this variable.
+NG_VERSION=$(head -5 "$0" 2>/dev/null | grep -o 'nodeguard\.sh v[0-9][0-9.]*' | head -1 | sed 's/.*v//')
+case "$NG_VERSION" in ''|*[!0-9.]*) NG_VERSION="v0-unparsed" ;; *) NG_VERSION="v$NG_VERSION" ;; esac
 
 # v9 tunables (override in conf)
 WIN_SEC=${WIN_SEC:-900}          # mild-anomaly window: 2 hits inside window
@@ -2607,7 +2657,9 @@ if [ "$NG_CHECK" = "1" ]; then
   #       just [ -d ] / [ -L ] / [ -e ] on "$ST_WRITE.tmp".
   #   (b) WRITABILITY: only a real write can detect ENOSPC or a read-only mount,
   #       so a scratch file is written and READ BACK (busybox ash reports ENOSPC
-  #       with rc=1 and NO stderr - measured r7f - so the read-back is the test).
+  #       with rc=1 and NO stderr - measured r7f on the router; the busybox-w32
+  #       sandbox has no tmpfs and no /dev/full, so that exact mode cannot be
+  #       replayed here - so the read-back is the test).
   # The scratch name is UNIQUE (.ngstatechk.$$), deliberately NOT
   # "$ST_WRITE.tmp": a --check running beside a live round must never clobber
   # that round's staging file. It lives in the same DIRECTORY as the real target,
@@ -2852,6 +2904,48 @@ if [ "$NG_CHECK" = "1" ]; then
   else
     echo "check_latency_guard=off (NG_LAT_GUARD unset or 0 - v9.35 behaviour)"
   fi
+  # F82 (v9.37): the two STREAK FILES had no probe at all. lat_write/spk_write
+  # both discard every failure signal: the redirection may still print a shell
+  # diagnostic, but no rc the callers look at and no log line, so a full tmpfs,
+  # a read-only mount or a directory squatting on the path leaves the streak
+  # unwritten - it never persists and the guard
+  # that depends on it (NG_LAT_ROUNDS>=2, F34 unstick streak) is dead while
+  # --check prints check_result=ok. Same class as F74/F60, same probe shape:
+  # a UNIQUE scratch name (never the real name) in the target's own directory,
+  # written, READ BACK, then removed at once. The read-back is what decides:
+  # rc alone is not enough, because both writers are fire-and-forget and a
+  # short/failed write can still leave no log line. The subshell form keeps
+  # the shell's redirect diagnostic off stderr (measured on busybox 1.36,
+  # probe suptest case A: bare `> f 2>/dev/null` still prints the
+  # "Is a directory" line when the target is a directory).
+  # Read-only contract preserved: the real streak file is never created.
+  chk_streak_file(){
+    _ckk=$1; _ckp=$2
+    if [ -z "$_ckp" ]; then
+      echo "check_${_ckk}_file=FAIL_NOT_WRITABLE [empty path] - ${_ckk}_write could never persist the streak cause=${_ckk}_UNWRITABLE"
+      CHK_FAIL=1
+      return 0
+    fi
+    if [ -d "$_ckp" ] && [ ! -L "$_ckp" ]; then
+      echo "check_${_ckk}_file=FAIL_NOT_WRITABLE [$_ckp] is a DIRECTORY - ${_ckk}_write would fail silently and the streak could never persist cause=${_ckk}_UNWRITABLE"
+      CHK_FAIL=1
+      return 0
+    fi
+    _ckd=${_ckp%/*}
+    case "$_ckd" in "$_ckp") _ckd=. ;; esac
+    _cks="$_ckd/.ng${_ckk}chk.$$"
+    if ( printf 'x' > "$_cks" ) 2>/dev/null && [ "$(cat "$_cks" 2>/dev/null)" = "x" ]; then
+      rm -f "$_cks" 2>/dev/null
+      echo "check_${_ckk}_file=ok [$_ckp] (scratch write+read-back probe)"
+    else
+      rm -f "$_cks" 2>/dev/null
+      echo "check_${_ckk}_file=FAIL_NOT_WRITABLE [$_ckp] cannot take a write or is full (scratch write+read-back failed) - the streak could never persist cause=${_ckk}_UNWRITABLE"
+      CHK_FAIL=1
+    fi
+    return 0
+  }
+  chk_streak_file lat "$NG_LAT"
+  chk_streak_file spk "${NG_SPK:-/var/run/nodeguard.spk}"
   if [ "$CHK_FAIL" = "1" ]; then
     echo "check_result=FAIL"
     exit 1
@@ -3002,7 +3096,12 @@ fi
 # unconditionally fatal, so the main shell cannot fall back by itself); the
 # honest fix is to make the failure diagnosable and to leave no lock behind.
 FLOCK_OPENING=0
-trap '[ "$FLOCK_OPENING" = "1" ] && log "ERR deploy lock open failed mid-round (F54): shell terminated by exec redirect, round aborted cause=FLOCK_OPEN_DIED"; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
+# F84 (v9.37): this arm only released the lock. The INT/TERM/HUP arms below
+# have swept the round's scratch files since F53b, but a death in the
+# flock-open window (or an early exit in S2, before SECTION 6 takes over)
+# left /tmp/ng9_* behind until reboot. ng_rm_tmp is defined far above and
+# silently skips unset names, so it is safe on every path this trap covers.
+trap '[ "$FLOCK_OPENING" = "1" ] && log "ERR deploy lock open failed mid-round (F54): shell terminated by exec redirect, round aborted cause=FLOCK_OPEN_DIED"; ng_rm_tmp; rmdir "$LOCK_DIR" 2>/dev/null' EXIT
 # F41 (v9.19): a TERM/INT/HUP that arrives BEFORE SECTION 6 installs its
 # on_exit trap must END the round. The old single trap
 #   trap 'rmdir "$LOCK_DIR"' EXIT INT TERM HUP
@@ -3360,7 +3459,11 @@ save_state(){
 # script version), and legacy bare-number files are dropped as unverifiable.
 SPK_DEF=/var/run/nodeguard.spk
 SPK_CARRY=0
-spk_write(){ printf '%s:%s' "$1" "$NOW" > "${NG_SPK:-$SPK_DEF}" 2>/dev/null; }
+# F82b (v9.37): same stderr note as lat_write (F83) - the bare redirect form
+# leaks the shell's own diagnostic on a failed redirect, the subshell form
+# does not. spk_write itself stays fire-and-forget (the --check probe above
+# is what reports a dead SPK path); this only silences the diagnostic.
+spk_write(){ ( printf '%s:%s' "$1" "$NOW" > "${NG_SPK:-$SPK_DEF}" ) 2>/dev/null; }
 spk_read(){
   _sf="${NG_SPK:-$SPK_DEF}"; _n=0
   case "$SPK_TTL" in ''|*[!0-9]*) SPK_TTL=450 ;; esac
@@ -3425,7 +3528,49 @@ lat_read(){
   esac
   LAT_STREAK=$_s; LAT_TS=$_t
 }
-lat_write(){ printf '%s:%s' "${1:-0}" "${2:-0}" > "${NG_LAT:-/var/run/nodeguard.lat}" 2>/dev/null; }
+# F83 (v9.37): THIS WRITE HAD NO VERDICT. The one-liner above ended in
+# `2>/dev/null`, so the streak could be lost while the round carried on as if
+# it had been saved - the guard would then need one extra slow round, or never
+# fire at all while NG_LAT_ROUNDS>=2. Two ways it can fail, and only one of
+# them shows a diagnostic:
+#   * read-only mount / EISDIR on the path: the round keeps going, the streak
+#     is not written. cron throws stderr away, so from the LOG's point of view
+#     it is silent too.
+#   * ENOSPC (filesystem full): busybox ash returns rc=1 with NO stderr at all
+#     (measured r7f on the router), so nothing anywhere reports it.
+# Same fix as save_state's F74: write, then READ BACK what was actually stored
+# and compare - that is the only test that sees both cases.
+# F74b's rule applies too: one round says it ONCE (lat_write is reached on
+# every guard-on healthy round), later calls stay silent but still try. The
+# return value is deliberately not consumed by the call sites - a lost streak
+# must never abort a round, it only has to be visible.
+# NOTE on stderr - two DIFFERENT failure modes, measured separately:
+#   (a) EISDIR (a directory squatting on the path): measured on busybox 1.36,
+#       probes oref (verbatim v9.36 lat_write) and suptest, case A vs B. The
+#       bare `printf > file 2>/dev/null` form STILL prints the shell's own
+#       "can't create ...: Is a directory" line, because redirections are
+#       applied left to right and the failed `> file` aborts before the later
+#       `2>/dev/null` takes effect. Only `( ... ) 2>/dev/null` silences it.
+#       v9.36 shipped the bare form, so a manual run could print that line;
+#       cron discards stderr either way.
+#   (b) ENOSPC (filesystem full): NOT reproducible on the busybox-w32 sandbox
+#       (it has no tmpfs and no /dev/full), so the r7f note above stands on
+#       the original router measurement: rc=1 with NO stderr at all, which is
+#       exactly why only the read-back - not rc, not stderr - can see it.
+# The write below keeps the subshell form so (a) is gone as well.
+lat_write(){
+  _lwp="${NG_LAT:-/var/run/nodeguard.lat}"
+  _lwv="${1:-0}:${2:-0}"
+  ( printf '%s' "$_lwv" > "$_lwp" ) 2>/dev/null
+  if [ "$(cat "$_lwp" 2>/dev/null)" != "$_lwv" ]; then
+    if [ "${_lwsaid:-0}" != "1" ]; then
+      _lwsaid=1
+      log "ERR lat streak write failed [$_lwp] (read-back mismatch) - the latency guard cannot accumulate NG_LAT_ROUNDS consecutive slow rounds this round cause=LAT_WRITE_FAIL"
+    fi
+    return 1
+  fi
+  return 0
+}
 spk_write 0
 
 # ============================================================
@@ -4043,6 +4188,17 @@ on_exit(){
   if [ "$OE_RUN" = "1" ]; then exit "$OE_RC"; fi
   OE_RUN=1
   TERM_SIG=1
+  # F85 (v9.37): THE MASK GOES ON FIRST, NOT LAST. It used to sit at the END
+  # of this function, i.e. after the ~13s restore - so a second TERM/HUP in
+  # that window was still delivered to the signal arm, which sets OE_RC and
+  # calls on_exit again; ash runs a trap arm to completion before starting
+  # another, so it queued behind the running get_now/put_node and then hit the
+  # `OE_RUN=1` line above, i.e. `exit` MID-RESTORE and a group left on a
+  # half-tested node. Masking here makes the second signal a no-op for the
+  # remainder of the trap (bounded by the restore itself), which is what the
+  # comment at the bottom always claimed. The tail keeps its own `trap ''` as
+  # a second, harmless idempotent pass.
+  trap '' INT TERM HUP
   # F53 (v9.22): THE LOCK MUST OUTLIVE THE RESTORE. This function used to rmdir
   # the lock FIRST and then spend up to ~13s restoring the group (get_now -m3,
   # put_node = 2 tries x (5s+1s)). Measured on the router with probe r4r3 case
